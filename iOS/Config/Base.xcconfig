@@ -1,0 +1,10 @@
+// Shared build settings for the Sunshine Calendar iOS app.
+// Personal signing settings belong in Local.xcconfig next to this file
+// (ignored by Git). For example:
+//   SUNSHINE_DEVELOPMENT_TEAM = ABCDE12345
+//   SUNSHINE_BUNDLE_ID = com.example.sunshine
+SUNSHINE_BUNDLE_ID = com.devon.calendarstudio.ios
+SUNSHINE_DEVELOPMENT_TEAM =
+SUNSHINE_MARKETING_VERSION = 1.0
+SUNSHINE_BUILD_NUMBER = 1
+#include? "Local.xcconfig"

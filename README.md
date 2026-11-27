@@ -15,6 +15,10 @@ open "build/Sunshine Calendar.app"
 
 `setup-signing.sh` creates a local development certificate and imports its private key into your login Keychain. Review the script before running it; macOS may request approval. The certificate is trusted only for code signing at the user level. Reuse this identity for future builds to preserve app permissions. Alternatively, `./build.sh --temporary-signing` creates a one-off build without installing a certificate, but macOS may ask for Calendar access again after each rebuild.
 
+## iPhone and iPad
+
+An iOS version with the same week grid, daylight ribbons, Event Bank, weather, Focus, Notion links and command palette lives in `iOS/`. See [iOS/README.md](iOS/README.md) to install it on your phone via TestFlight or a direct install.
+
 ## Use
 
 Open `build/Sunshine Calendar.app`. It starts with sample calendars until full Calendar access is granted. After that, it reconnects automatically on launch and remembers calendar visibility choices. Sample edits last until the app closes.
@@ -58,7 +62,7 @@ Drag the small handle along the bank’s left edge to resize it, or use its side
 
 Bank data uses the private `My Drive/Calendar Studio/Event Bank` folder in the connected Google Drive account. Each revision is a separate file under `records`, allowing independent tasks edited on different Macs to merge. Scheduled/removed records prevent stale offline edits from resurrecting tasks. Simultaneous edits to the same task are rejected when detected; conflicting revisions are resolved consistently. Sync arrival is handled by Google Drive; the app checks the folder every three seconds and when activated. The UI confirms local folder saves, not completion of an upload to Google.
 
-Use the same bank folder and Google Drive account on another Mac running Sunshine Calendar. The bank menu can choose a folder or show it in Finder. Keep the folder available offline in Drive for desktop. Tasks whose calendars cannot be uniquely matched on another Mac require choosing a calendar before scheduling. A future iPhone app will need Google Drive API integration.
+Use the same bank folder and Google Drive account on another Mac running Sunshine Calendar. The bank menu can choose a folder or show it in Finder. Keep the folder available offline in Drive for desktop. Tasks whose calendars cannot be uniquely matched on another Mac require choosing a calendar before scheduling. The iPhone app can link the same folder through the Files app (see [iOS/README.md](iOS/README.md#sharing-the-event-bank-with-the-mac)).
 
 If calendar saving fails, the task stays in the bank. If calendar saving succeeds while the bank folder becomes unavailable, the task is hidden locally and its scheduled receipt is retried when the folder returns. A bank task should be scheduled on one Mac at a time; file sync does not provide a cross-device scheduling lock. Cross-device transport has not been validated on a second physical Mac.
 

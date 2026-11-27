@@ -21,3 +21,9 @@ records/
 .envrc
 local-settings.json
 public-release/
+
+# iOS app: personal signing settings, App Store Connect keys and Xcode user data
+iOS/Config/Local.xcconfig
+*.p8
+xcuserdata/
+*.xcresult
