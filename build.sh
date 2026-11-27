@@ -49,6 +49,8 @@ cp Resources/TimezoneLand.geojson Resources/TimezoneLand-attribution.txt Resourc
 cp -R Resources/AttributionIcons "$app_stage/Contents/Resources/AttributionIcons"
 cp -R Resources/FieldIcons "$app_stage/Contents/Resources/FieldIcons"
 cp Resources/Relaunch.sh "$app_stage/Contents/Resources/Relaunch.sh"
+# Keep the icon full-bleed and opaque: macOS 26 rounds it into the app-icon shape itself,
+# but boxes icons that draw their own rounded square inside a gray squircle.
 cp Resources/CalendarStudio.icns "$app_stage/Contents/Resources/CalendarStudio.icns"
 codesign --force --sign "$signing_identity" --identifier com.devon.calendarstudio "$app_stage"
 codesign --verify --strict "$app_stage"
