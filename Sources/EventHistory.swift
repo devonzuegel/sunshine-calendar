@@ -45,13 +45,30 @@ struct EventSnapshot {
         rules = occurrenceOnly ? nil : event.recurrenceRules?.compactMap { $0.copy() as? EKRecurrenceRule }
         availability = event.availability
     }
-    func apply(to event: EKEvent, calendar: EKCalendar) {
+    // EKObject.copy() can retain the backing calendar-store identity. A new
+    // event must receive newly constructed children, especially after Cut has
+    // deleted their original owner.
+    static func detachedLocation(_ source: EKStructuredLocation?) -> EKStructuredLocation? {
+        guard let source else { return nil }
+        let location = EKStructuredLocation(title:source.title ?? "")
+        location.geoLocation = source.geoLocation; location.radius = source.radius
+        return location
+    }
+    static func detachedAlarm(_ source: EKAlarm) -> EKAlarm {
+        let alarm = source.absoluteDate.map { EKAlarm(absoluteDate:$0) } ?? EKAlarm(relativeOffset:source.relativeOffset)
+        alarm.structuredLocation = detachedLocation(source.structuredLocation)
+        alarm.proximity = source.proximity
+        if let email = source.emailAddress { alarm.emailAddress = email }
+        else if let sound = source.soundName { alarm.soundName = sound }
+        return alarm
+    }
+    func apply(to event: EKEvent, calendar: EKCalendar, detached: Bool = false) {
         event.calendar = calendar; event.title = entry.title
         event.startDate = entry.start; event.endDate = entry.end; event.isAllDay = entry.allDay
         event.timeZone = timeZone; event.location = location
-        event.structuredLocation = structuredLocation?.copy() as? EKStructuredLocation
+        event.structuredLocation = detached ? Self.detachedLocation(structuredLocation) : structuredLocation?.copy() as? EKStructuredLocation
         event.notes = notes; event.url = url
-        event.alarms = alarms?.compactMap { $0.copy() as? EKAlarm }
+        event.alarms = detached ? alarms?.map(Self.detachedAlarm) : alarms?.compactMap { $0.copy() as? EKAlarm }
         if capturesRecurrence { event.recurrenceRules = rules?.compactMap { $0.copy() as? EKRecurrenceRule } }
         if availability != .notSupported { event.availability = availability }
     }

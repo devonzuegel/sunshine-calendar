@@ -3,6 +3,13 @@ import AppKit
 import MapKit
 
 enum LocationDirections {
+    static func webURL(for location: String) -> URL? {
+        let text = location.trimmingCharacters(in:.whitespacesAndNewlines)
+        let value = text.lowercased().hasPrefix("www.") ? "https://"+text : text
+        guard let url = URL(string:value), let scheme = url.scheme?.lowercased(),
+              ["https","http"].contains(scheme), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
     static func url(for location: String) -> URL? {
         let destination = location.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !destination.isEmpty else { return nil }

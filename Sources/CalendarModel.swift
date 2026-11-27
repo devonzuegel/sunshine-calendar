@@ -40,6 +40,10 @@ struct CalendarEntry: Identifiable {
     var invitationStatus: InvitationStatus = .none
     var notes = ""
     var location = ""
+    var url = ""
+    var declinedGuests: [DeclinedGuest] = []
+    var guestResponses = GuestResponseSummary()
+    var originalTimeZoneID: String? = nil
     var displayTitle: String {
         let prefix = [.maybe,.declined,.delegated].contains(invitationStatus) ? invitationStatus.label+" · " : ""
         return prefix+title
@@ -72,6 +76,10 @@ enum CalendarReadOnlyReason: Equatable {
 }
 
 struct CalendarSource: Identifiable {
+    var isMeetingAvailability: Bool {
+        let base = title.components(separatedBy:"[").first ?? title
+        return base.split(whereSeparator: \.isWhitespace).joined(separator:" ").lowercased() == "meeting availability"
+    }
     var id: String
     var title: String
     var account: String
@@ -180,6 +188,7 @@ struct EventChange {
     var entry: CalendarEntry
     var start: Date
     var end: Date
+    var allDay: Bool? = nil
 }
 
 enum CalendarNotePreview {
@@ -219,6 +228,18 @@ enum CalendarNotePreview {
 }
 
 @MainActor enum EventTimeLabel {
+    static func originalZoneLabel(for event:CalendarEntry, viewTimeZone:TimeZone) -> String? {
+        guard !event.allDay, let identifier = event.originalTimeZoneID,
+              let zone = TimeZone(identifier:identifier), zone != viewTimeZone else { return nil }
+        var calendar = Calendar(identifier:.gregorian); calendar.timeZone = zone
+        let range = string(start:event.start,end:event.end,calendar:calendar,includeDuration:false)
+        let abbreviation = zone.abbreviation(for:event.start) ?? zone.identifier
+        // Use the familiar generic US zone labels while respecting DST when converting dates.
+        let generic = ["EST":"ET","EDT":"ET","PST":"PT","PDT":"PT","CST":"CT","CDT":"CT","MST":"MT","MDT":"MT"]
+        let endAbbreviation = zone.abbreviation(for:event.end) ?? abbreviation
+        let label = endAbbreviation == abbreviation ? (generic[abbreviation] ?? abbreviation) : abbreviation+"/"+endAbbreviation
+        return range+" "+label
+    }
     static func string(start: Date, end: Date, calendar: Calendar, includeDuration: Bool = true) -> String {
         func clock(_ date: Date) -> String {
             CalendarDateFormatting.string(date,timeZone:calendar.timeZone,format:calendar.component(.minute,from:date) == 0 ? "ha" : "h:mma",locale:Locale(identifier:"en_US_POSIX")).lowercased()
@@ -240,15 +261,16 @@ enum CalendarNotePreview {
 
 enum CalendarMath {
     static let hourHeight: CGFloat = 64
-    static let defaultSnapMinutes = 5
-    static func snappedMinutes(_ height: CGFloat, fine: Bool = false) -> Int {
-        let step = fine ? 1 : defaultSnapMinutes
+    static let defaultSnapMinutes = 15
+    static func snapStep(fine: Bool = false, command: Bool = false) -> Int { command ? 5 : (fine ? 1 : defaultSnapMinutes) }
+    static func snappedMinutes(_ height: CGFloat, fine: Bool = false, command: Bool = false) -> Int {
+        let step = snapStep(fine:fine,command:command)
         return Int((height / hourHeight * 60 / CGFloat(step)).rounded()) * step
     }
-    static func creationRange(from first: CGFloat, to last: CGFloat, fine: Bool = false) -> ClosedRange<Int> {
-        let step = fine ? 1 : defaultSnapMinutes
-        let a = max(0,min(1440-step,snappedMinutes(first,fine:fine)))
-        let b = max(0,min(1440,snappedMinutes(last,fine:fine)))
+    static func creationRange(from first: CGFloat, to last: CGFloat, fine: Bool = false, command: Bool = false) -> ClosedRange<Int> {
+        let step = snapStep(fine:fine,command:command)
+        let a = max(0,min(1440-step,snappedMinutes(first,fine:fine,command:command)))
+        let b = max(0,min(1440,snappedMinutes(last,fine:fine,command:command)))
         let lower = min(a,b), upper = max(a,b)
         return lower...min(1440,max(lower+step,upper))
     }
@@ -261,6 +283,15 @@ enum CalendarMath {
         }
         let shifted = (startEdge ? entry.start : entry.end).addingTimeInterval(Double(minutes)*60)
         return EventChange(entry:entry,start:startEdge ? min(shifted,entry.end.addingTimeInterval(-60)) : entry.start,end:startEdge ? entry.end : max(shifted,entry.start.addingTimeInterval(60)))
+    }
+    static func sharedBoundaryChanges(earlier: CalendarEntry, later: CalendarEntry, minutes: Int) -> [EventChange] {
+        guard earlier.id != later.id, !earlier.allDay, !later.allDay,
+              earlier.writable, later.writable,
+              abs(earlier.end.timeIntervalSince(later.start)) < 0.5,
+              earlier.end.timeIntervalSince(earlier.start) >= 60,
+              later.end.timeIntervalSince(later.start) >= 60 else { return [] }
+        let boundary = min(later.end.addingTimeInterval(-60),max(earlier.start.addingTimeInterval(60),earlier.end.addingTimeInterval(Double(minutes)*60)))
+        return [EventChange(entry:earlier,start:earlier.start,end:boundary),EventChange(entry:later,start:boundary,end:later.end)]
     }
     static func shifted(_ entries: [CalendarEntry], minutes: Int) -> [EventChange] {
         entries.map { EventChange(entry: $0, start: $0.start.addingTimeInterval(Double(minutes) * 60), end: $0.end.addingTimeInterval(Double(minutes) * 60)) }
@@ -291,6 +322,8 @@ enum CalendarMath {
         case "7": setView(.week)
         case "s": defaults.set(!(defaults.object(forKey:"sidebarVisible") as? Bool ?? true),forKey:"sidebarVisible")
         case "b": defaults.set(!(defaults.object(forKey:"eventBankCollapsed") as? Bool ?? false),forKey:"eventBankCollapsed")
+        case "a": availabilityExpanded.toggle()
+        case "f": NotificationCenter.default.post(name:.openFocusPanel,object:self)
         case "t": today()
         case "w" where selected.isEmpty: setView(.week)
         case "m" where selected.isEmpty: setView(viewMode == .month ? .monthDetailed : .month)
@@ -306,10 +339,23 @@ enum CalendarMath {
     func startViewKeyboardHandling() {
         guard viewShortcutMonitor == nil else { return }
         viewShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in
-            guard let window = event.window, window == NSApp.mainWindow,
+            guard let window = event.window,
+                  (window == NSApp.mainWindow ||
+                   (window.identifier?.rawValue == "SunshineFocusPopover" &&
+                    event.charactersIgnoringModifiers?.lowercased() == "f" &&
+                    (event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty ||
+                     FocusShortcutAction.resolve(key:"f",modifiers:event.modifierFlags) != nil))),
                   window.attachedSheet == nil, window.sheetParent == nil,
                   !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField) else { return event }
             let modifiers = event.modifierFlags.intersection([.command,.control,.option,.shift])
+            if self?.draft == nil,
+               let action = FocusShortcutAction.resolve(key:event.charactersIgnoringModifiers ?? "",modifiers:modifiers) {
+                switch action {
+                case .toggleTimer: FocusSession.shared.toggleTimer()
+                case .toggleSound: FocusSession.shared.toggleSound()
+                }
+                return nil
+            }
             if let self, self.bankHasFocus, self.draft == nil {
                 if modifiers == .command {
                     switch event.charactersIgnoringModifiers?.lowercased() {
@@ -335,6 +381,7 @@ enum CalendarMath {
     func setView(_ mode: CalendarViewMode) {
         guard mode != viewMode else { return }
         dateJump = nil
+        monthScrollRange = nil
         viewMode = mode
         if persistViewChoice { UserDefaults.standard.set(mode.rawValue,forKey:"calendarViewMode") }
         if mode.isTimeline { firstVisibleDay = calendar.startOfDay(for:anchor) }
@@ -398,12 +445,24 @@ enum CalendarMath {
     @Published var horizontalOffset: CGFloat = 0
     @Published var trackingHorizontalScroll = false
     @Published var comparisonTimeZones: [String] = [] {
-        didSet { UserDefaults.standard.set(comparisonTimeZones,forKey:"comparisonTimeZones") }
+        didSet {
+            UserDefaults.standard.set(comparisonTimeZones,forKey:"comparisonTimeZones")
+            hiddenComparisonTimeZones.formIntersection(comparisonTimeZones)
+        }
+    }
+    @Published private(set) var hiddenComparisonTimeZones: Set<String> = [] {
+        didSet { if persistViewChoice { UserDefaults.standard.set(Array(hiddenComparisonTimeZones).sorted(),forKey:"hiddenComparisonTimeZones") } }
+    }
+    var visibleComparisonTimeZones: [String] { comparisonTimeZones.filter { !hiddenComparisonTimeZones.contains($0) } }
+    func toggleComparisonTimeZoneVisibility(_ identifier: String) {
+        guard comparisonTimeZones.contains(identifier), identifier != primaryTimeZoneID else { return }
+        if hiddenComparisonTimeZones.contains(identifier) { hiddenComparisonTimeZones.remove(identifier) }
+        else { hiddenComparisonTimeZones.insert(identifier) }
     }
     static var timeColumnWidth: CGFloat { AppTextSize.points(34) }
     static var timeRibbonGap: CGFloat { AppTextSize.points(4) }
-    var timeGutterWidth: CGFloat { CGFloat(1+comparisonTimeZones.count)*Self.timeColumnWidth+Self.timeRibbonGap }
-    var clockZones: [TimeZone] { comparisonTimeZones.compactMap(TimeZone.init(identifier:)) + [primaryTimeZone] }
+    var timeGutterWidth: CGFloat { CGFloat(1+visibleComparisonTimeZones.count)*Self.timeColumnWidth+Self.timeRibbonGap }
+    var clockZones: [TimeZone] { visibleComparisonTimeZones.compactMap(TimeZone.init(identifier:)) + [primaryTimeZone] }
     func toggleComparisonZone(_ identifier: String) {
         if comparisonTimeZones.contains(identifier) { comparisonTimeZones.removeAll { $0 == identifier } }
         else if comparisonTimeZones.count < 2 && identifier != primaryTimeZoneID { comparisonTimeZones.append(identifier) }
@@ -423,6 +482,7 @@ enum CalendarMath {
     @Published var sources: [CalendarSource] = []
     @Published var visible: Set<String> = []
     @Published private(set) var calendarsHidden = false
+    @Published var availabilityExpanded = false
     @Published var selected: Set<String> = []
     @Published private(set) var creationCalendarID: String?
     @Published var live = false
@@ -448,6 +508,8 @@ enum CalendarMath {
     let daylight = DaylightLocation()
     let weather = WeatherOverlay()
     let store = EKEventStore()
+    private(set) var eventReadStore = EKEventStore()
+    private var eventReadIdentifiers: [String:String] = [:]
     let bank: EventBankStore
     private var observer: NSObjectProtocol?
     private var sampleEntries: [CalendarEntry] = []
@@ -456,9 +518,49 @@ enum CalendarMath {
     private var knownSources: Set<String> = []
     private var restoredCalendarVisibility = false
     var monthScrollRange: (start: Date, end: Date)?
+    private var monthLoadTask: Task<Void,Never>?
+    private var monthLoadToken = UUID()
+    private var monthWeekCache: [Date:[CalendarEntry]] = [:]
+    private var monthCacheOrder: [Date] = []
+    @Published private(set) var monthEventsLoading = false
     func loadMonthScrollRange(start: Date, end: Date) {
+        if monthScrollRange?.start == start && monthScrollRange?.end == end { return }
         monthScrollRange = (start,end)
-        reload()
+        loadMonthEvents(start:start,end:end)
+    }
+    private func loadMonthEvents(start:Date,end:Date,refresh:Bool = false) {
+        monthLoadTask?.cancel(); monthLoadToken = UUID()
+        let token = monthLoadToken, calendar = self.calendar
+        var weeks:[Date] = []; var date = start
+        while date < end { weeks.append(date); date = calendar.date(byAdding:.day,value:7,to:date)! }
+        if refresh { for week in weeks { monthWeekCache.removeValue(forKey:week) } }
+        entries = Array(Dictionary(weeks.flatMap { monthWeekCache[$0] ?? [] }.map { ($0.id,$0) },uniquingKeysWith:{ a,_ in a }).values)
+        monthEventsLoading = true
+        let live = self.live, samples = sampleEntries
+        monthLoadTask = Task { @MainActor [weak self] in
+            // Let the date-only grid commit before event work starts.
+            await Task.yield()
+            guard let self else { return }
+            for week in weeks {
+                guard !Task.isCancelled, self.monthLoadToken == token, !self.viewMode.isTimeline, self.viewMode != .year else { return }
+                let finish = calendar.date(byAdding:.day,value:7,to:week)!
+                let items: [CalendarEntry]
+                if live {
+                    items = await Task.detached(priority:.userInitiated) {
+                        let reader = EKEventStore()
+                        let calendars = reader.calendars(for:.event).filter { !$0.title.hasPrefix("- ") }
+                        return reader.events(matching:reader.predicateForEvents(withStart:week,end:finish,calendars:calendars)).map { self.entry($0) }
+                    }.value
+                } else { items = samples.filter { $0.start < finish && $0.end > week } }
+                guard !Task.isCancelled, self.monthLoadToken == token else { return }
+                self.monthWeekCache[week] = items
+                self.monthCacheOrder.removeAll { $0 == week }; self.monthCacheOrder.append(week)
+                while self.monthCacheOrder.count > 24 { self.monthWeekCache.removeValue(forKey:self.monthCacheOrder.removeFirst()) }
+                self.entries = Array(Dictionary(weeks.flatMap { self.monthWeekCache[$0] ?? [] }.map { ($0.id,$0) },uniquingKeysWith:{ a,_ in a }).values)
+                await Task.yield()
+            }
+            self.monthEventsLoading = false
+        }
     }
     private var eventRangeStart: Date { !viewMode.isTimeline && viewMode != .year ? monthScrollRange?.start ?? weekStart : weekStart }
     private var eventRangeEnd: Date { !viewMode.isTimeline && viewMode != .year ? monthScrollRange?.end ?? weekEnd : weekEnd }
@@ -474,7 +576,15 @@ enum CalendarMath {
     var shown: [CalendarEntry] {
         guard !calendarsHidden else { return [] }
         let activeIDs = Set(sources.filter { !$0.title.hasPrefix("- ") }.map(\.id))
-        return entries.filter { visible.contains($0.calendarID) && activeIDs.contains($0.calendarID) }
+        let displayed = entries.filter { visible.contains($0.calendarID) && activeIDs.contains($0.calendarID) }
+        guard let draft, let original = draft.original, draft.calendarID != original.calendarID,
+              let color = sources.first(where:{ $0.id == draft.calendarID })?.color else { return displayed }
+        return displayed.map { item in
+            guard original.id == item.id else { return item }
+            var preview = item
+            preview.color = color
+            return preview
+        }
     }
     var selection: [CalendarEntry] { shown.filter { selected.contains($0.id) } }
 
@@ -488,6 +598,7 @@ enum CalendarMath {
             if let saved = UserDefaults.standard.string(forKey:"primaryTimeZone"), TimeZone(identifier:saved) != nil { primaryTimeZoneID = saved }
             firstVisibleDay = calendar.dateInterval(of:.weekOfYear,for:Date())!.start
             comparisonTimeZones = Array((UserDefaults.standard.stringArray(forKey:"comparisonTimeZones") ?? []).filter { TimeZone(identifier:$0) != nil && $0 != primaryTimeZoneID }.reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(2))
+            hiddenComparisonTimeZones = Set(UserDefaults.standard.stringArray(forKey:"hiddenComparisonTimeZones") ?? []).intersection(comparisonTimeZones)
         }
         if reconnectIfAuthorized && UserDefaults.standard.bool(forKey:"restoreAfterRestart") {
             let preferences = UserDefaults.standard
@@ -514,12 +625,35 @@ enum CalendarMath {
         self.bank.onHistoryChange = { [weak self] name, before, after in
             self?.recordBank(name, before:before, after:after)
         }
-        observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
-            Task { @MainActor in if self?.live == true { self?.reload() } }
-        }
+        observeEventStore()
         if reconnectIfAuthorized && EKEventStore.authorizationStatus(for:.event) == .fullAccess {
-            live = true; knownSources = []; visible = []; reload()
+            live = true; knownSources = []; visible = []; reload(rebuildStore:true)
         }
+    }
+    private func observeEventStore() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = NotificationCenter.default.addObserver(forName:.EKEventStoreChanged,object:store,queue:.main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.live else { return }
+                self.reload(rebuildStore:true)
+            }
+        }
+    }
+    // The write store may expose an incomplete local cache immediately after
+    // a commit. Replace only the read connection: undo snapshots and in-flight
+    // writes continue to belong to the same write store.
+    func rebuildEventReadStore() { eventReadStore = EKEventStore() }
+    private func liveEvent(for item: CalendarEntry) -> EKEvent? {
+        if let cached = ekEvents[item.id], cached.refresh(), key(cached) == item.id { return cached }
+        if let identifier = eventReadIdentifiers[item.id], let event = store.event(withIdentifier:identifier), key(event) == item.id {
+            ekEvents[item.id] = event; return event
+        }
+        // Recurring occurrences must match their date as well as their series.
+        let predicate = store.predicateForEvents(withStart:item.start.addingTimeInterval(-1),end:item.end.addingTimeInterval(1),calendars:nil)
+        if let event = store.events(matching:predicate).first(where:{ key($0) == item.id }) {
+            ekEvents[item.id] = event; return event
+        }
+        return nil
     }
     func connect() {
         guard !connecting else { return }
@@ -537,41 +671,94 @@ enum CalendarMath {
                 selected = []; clearHistory()
                 knownSources = []; visible = []
                 live = true; connecting = false
-                reload()
+                reload(rebuildStore:true)
             } catch { connecting = false; message = error.localizedDescription }
         }
     }
-    private func key(_ event: EKEvent) -> String {
+    nonisolated private func key(_ event: EKEvent) -> String {
         "\(event.calendarItemIdentifier)|\(event.startDate.timeIntervalSince1970)"
     }
-    private func entry(_ event: EKEvent) -> CalendarEntry {
-        CalendarEntry(id: key(event), title: event.title ?? "Untitled", start: event.startDate, end: event.endDate, calendarID: event.calendar.calendarIdentifier, color: NSColor(cgColor: event.calendar.cgColor) ?? .systemBlue, allDay: event.isAllDay, writable: event.calendar.allowsContentModifications, recurring: event.hasRecurrenceRules || event.isDetached, hasGuests: !(event.attendees ?? []).isEmpty,invitationStatus:event.organizer?.isCurrentUser == true ? .none : event.attendees?.first(where:{ $0.isCurrentUser }).map { InvitationStatus(participant:$0.participantStatus) } ?? .none,notes:event.notes ?? "",location:event.location ?? event.structuredLocation?.title ?? "")
+    nonisolated private func entry(_ event: EKEvent) -> CalendarEntry {
+        let attendees = (event.attendees ?? []).map { participant in
+            let id = participant.url.absoluteString.lowercased()
+            let email = EventAttendee.email(from:participant.url)
+            let name = participant.name?.trimmingCharacters(in:.whitespacesAndNewlines)
+            return EventAttendee(id:id,name:name?.isEmpty == false ? name! : (email ?? "Attendee"),email:email,response:InvitationStatus(participant:participant.participantStatus),isOrganizer:id == event.organizer?.url.absoluteString.lowercased(),isCurrentUser:participant.isCurrentUser)
+        }
+        return CalendarEntry(id: key(event), title: event.title ?? "Untitled", start: event.startDate, end: event.endDate, calendarID: event.calendar.calendarIdentifier, color: NSColor(cgColor: event.calendar.cgColor) ?? .systemBlue, allDay: event.isAllDay, writable: event.calendar.allowsContentModifications, recurring: event.hasRecurrenceRules || event.isDetached, hasGuests: !(event.attendees ?? []).isEmpty,invitationStatus:event.organizer?.isCurrentUser == true ? .none : event.attendees?.first(where:{ $0.isCurrentUser }).map { InvitationStatus(participant:$0.participantStatus) } ?? .none,notes:event.notes ?? "",location:event.location ?? event.structuredLocation?.title ?? "",url:event.url?.absoluteString ?? "",declinedGuests:DeclinedGuest.from(attendees),guestResponses:GuestResponseSummary.from(attendees),originalTimeZoneID:event.timeZone?.identifier)
+    }
+    func performPaletteAction(_ action: PaletteAction) {
+        switch action {
+        case .shortcuts: KeyboardShortcutsPresenter.shared.show()
+        case .jump(let date): jump(to:date)
+        case .openEvent(let event): openPaletteEvent(event)
+        case .create(let proposal):
+            jump(to:proposal.start)
+            if proposal.allDay { newAllDayEvent(from:proposal.start,through:proposal.start) }
+            else { newEvent(at:proposal.start,durationMinutes:proposal.minutes) }
+            draft?.title = proposal.title; draft?.location = proposal.location
+        case .timeZone(let operation,let id):
+            switch operation {
+            case .primary: setPrimaryTimeZone(id)
+            case .add:
+                if id != primaryTimeZoneID && !comparisonTimeZones.contains(id) && comparisonTimeZones.count < 2 { setComparisonZone(id,at:comparisonTimeZones.count) }
+            case .remove:
+                if let slot = comparisonTimeZones.firstIndex(of:id) { setComparisonZone(nil,at:slot) }
+            }
+        case .replaceTimeZone(let id,let slot): setComparisonZone(id,at:slot)
+        case .chooseReplacement: break
+        }
+    }
+    var palettePreviewEvents: [CalendarEntry] { sampleEntries }
+    func openPaletteEvent(_ event: CalendarEntry) {
+        if !visible.contains(event.calendarID) { toggle(event.calendarID) }
+        if calendarsHidden { toggleAllCalendarsHidden() }
+        jump(to:event.start)
+        guard let current = entries.first(where:{ $0.id == event.id }) else { message = "This event is no longer available. Refresh and search again."; return }
+        selected = [current.id]
+        edit(current)
     }
     func scrollPreviewEntries(start: Date) -> [CalendarEntry] {
         guard !calendarsHidden else { return [] }
         let end = calendar.date(byAdding:.day,value:visibleDayCount,to:start)!
         if !live { return sampleEntries.filter { visible.contains($0.calendarID) && $0.start < end && $0.end > start } }
-        let calendars = store.calendars(for:.event).filter { visible.contains($0.calendarIdentifier) && !$0.title.hasPrefix("- ") }
+        let calendars = eventReadStore.calendars(for:.event).filter { visible.contains($0.calendarIdentifier) && !$0.title.hasPrefix("- ") }
         guard !calendars.isEmpty else { return [] }
-        return store.events(matching:store.predicateForEvents(withStart:start,end:end,calendars:calendars)).map(entry)
+        return eventReadStore.events(matching:eventReadStore.predicateForEvents(withStart:start,end:end,calendars:calendars)).map(entry)
     }
-    func reload() {
+    func reload(rebuildStore: Bool = false) {
+        if rebuildStore && live { rebuildEventReadStore() }
+        if !viewMode.isTimeline && viewMode != .year && !sources.isEmpty {
+            let start = monthScrollRange?.start ?? weekStart
+            let end = monthScrollRange?.end ?? weekEnd
+            loadMonthEvents(start:start,end:end,refresh:true)
+            return
+        }
+        monthLoadTask?.cancel(); monthLoadToken = UUID(); monthEventsLoading = false
         if live {
             guard EKEventStore.authorizationStatus(for:.event) == .fullAccess else {
                 live = false; entries = []; selected = []; status = "Calendar access unavailable"; return
             }
-            let calendars = store.calendars(for:.event).filter { !$0.title.hasPrefix("- ") }
-            sources = calendars.map { CalendarSource(id: $0.calendarIdentifier, title: $0.title, account: $0.source.title, color: NSColor(cgColor: $0.cgColor) ?? .systemBlue, writable: $0.allowsContentModifications,readOnlyReason:$0.allowsContentModifications ? nil : CalendarReadOnlyReason.resolve(type:$0.type,subscribed:$0.isSubscribed,account:$0.source.title)) }.sorted { ($0.account, $0.title) < ($1.account, $1.title) }
+            let calendars = eventReadStore.calendars(for:.event).filter { !$0.title.hasPrefix("- ") }
+            sources = CalendarSourceOrder.sorted(calendars.map { CalendarSource(id: $0.calendarIdentifier, title: $0.title, account: $0.source.title, color: NSColor(cgColor: $0.cgColor) ?? .systemBlue, writable: $0.allowsContentModifications,readOnlyReason:$0.allowsContentModifications ? nil : CalendarReadOnlyReason.resolve(type:$0.type,subscribed:$0.isSubscribed,account:$0.source.title)) })
             let ids = Set(sources.map(\.id))
             if !restoredCalendarVisibility {
                 if let saved = UserDefaults.standard.stringArray(forKey:"visibleCalendarIDs") { visible = Set(saved).intersection(ids) }
-                else { visible = ids }
+                else { visible = defaultVisibleCalendarIDs.intersection(ids) }
                 knownSources = ids
                 restoredCalendarVisibility = true
             }
-            visible.formUnion(ids.subtracting(knownSources)); visible.formIntersection(ids); knownSources = ids
-            let events: [EKEvent] = calendars.isEmpty ? [] : store.events(matching:store.predicateForEvents(withStart:eventRangeStart,end:eventRangeEnd,calendars:calendars))
-            ekEvents = Dictionary(events.map { (key($0), $0) }, uniquingKeysWith: { a, _ in a })
+            let newIDs = ids.subtracting(knownSources)
+            visible.formUnion(newIDs.intersection(defaultVisibleCalendarIDs))
+            visible.formIntersection(ids); knownSources = ids
+            let events: [EKEvent] = calendars.isEmpty ? [] : eventReadStore.events(matching:eventReadStore.predicateForEvents(withStart:eventRangeStart,end:eventRangeEnd,calendars:calendars))
+            eventReadIdentifiers = Dictionary(events.compactMap { event -> (String,String)? in
+                guard let identifier = event.eventIdentifier else { return nil }
+                return (key(event),identifier)
+            },uniquingKeysWith:{ first,_ in first })
+            let loadedIDs = Set(events.map(key))
+            ekEvents = ekEvents.filter { loadedIDs.contains($0.key) }
+            // Never put read-store EKEvents into the write-store handle cache.
             entries = events.map(entry)
             let range = DateInterval(start:eventRangeStart,end:eventRangeEnd)
             let current = Dictionary(events.map { event in
@@ -586,9 +773,9 @@ enum CalendarMath {
                 let changed = current.filter { identity,item in
                     guard let old = previous.events[identity] else { return false }
                     return item.title != old.title || item.start != old.start || item.end != old.end
-                        || item.calendarID != old.calendarID || item.notes != old.notes || item.location != old.location
+                        || item.calendarID != old.calendarID || item.notes != old.notes || item.location != old.location || item.url != old.url
                         || item.allDay != old.allDay || item.recurring != old.recurring || item.hasGuests != old.hasGuests
-                        || item.invitationStatus != old.invitationStatus || item.writable != old.writable || item.color != old.color
+                        || item.guestResponses != old.guestResponses || item.declinedGuests != old.declinedGuests || item.invitationStatus != old.invitationStatus || item.writable != old.writable || item.color != old.color
                 }.count
                 summary += added+removed+changed == 0 ? " · No changes since the previous refresh" : " · \(added) added · \(changed) updated · \(removed) removed since the previous refresh"
             }
@@ -628,6 +815,18 @@ enum CalendarMath {
     func today() { jump(to:Date()) }
     func calendarIDs(in account: String) -> Set<String> {
         Set(sources.filter { $0.account == account && !$0.title.hasPrefix("- ") }.map(\.id))
+    }
+    var defaultVisibleCalendarIDs: Set<String> {
+        let available = Set(sources.filter { !$0.title.hasPrefix("- ") }.map(\.id))
+        guard live, let saved = UserDefaults.standard.stringArray(forKey:"defaultVisibleCalendarIDs.v1") else { return available }
+        return Set(saved).intersection(available)
+    }
+    func resetCalendarVisibilityToDefault() {
+        visible = defaultVisibleCalendarIDs
+        calendarsHidden = false
+        if live { UserDefaults.standard.set(Array(visible),forKey:"visibleCalendarIDs") }
+        if persistViewChoice { UserDefaults.standard.set(false,forKey:"allCalendarsHidden") }
+        selected.formIntersection(Set(shown.map(\.id)))
     }
     func toggleCalendarGroup(_ account: String) {
         let ids = calendarIDs(in:account)
@@ -743,7 +942,7 @@ enum CalendarMath {
         } else if pasteboard === NSPasteboard.general, copiedPasteboardChange == pasteboard.changeCount {
             tasks = copiedEvents.compactMap { snapshot in
                 guard let source = sources.first(where:{ $0.id == snapshot.entry.calendarID && $0.writable }) ?? creationCalendar else { return nil }
-                return BankTask(title:snapshot.entry.title,minutes:min(10080,max(1,Int(snapshot.entry.end.timeIntervalSince(snapshot.entry.start)/60))),calendarID:source.id,calendarTitle:source.title,account:source.account,notes:snapshot.notes ?? snapshot.entry.notes)
+                return BankTask(title:snapshot.entry.title,minutes:min(10080,max(1,Int(snapshot.entry.end.timeIntervalSince(snapshot.entry.start)/60))),calendarID:source.id,calendarTitle:source.title,account:source.account,notes:snapshot.notes ?? snapshot.entry.notes,url:snapshot.url?.absoluteString ?? snapshot.draft?.url ?? (snapshot.entry.url.isEmpty ? nil : snapshot.entry.url))
             }
         } else { return }
         guard !tasks.isEmpty else { return }
@@ -787,8 +986,7 @@ enum CalendarMath {
                 // Resolve and validate the full selection before staging any removals.
                 var resolved: [EKEvent] = []
                 for item in items {
-                    let predicate = store.predicateForEvents(withStart:item.start.addingTimeInterval(-1),end:item.end.addingTimeInterval(1),calendars:nil)
-                    guard let event = store.events(matching:predicate).first(where:{ key($0) == item.id }),
+                    guard let event = liveEvent(for:item),
                           event.calendar.allowsContentModifications, event.startDate == item.start,
                           event.endDate == item.end, event.calendar.calendarIdentifier == item.calendarID,
                           event.title == item.title else {
@@ -806,18 +1004,18 @@ enum CalendarMath {
             }
             record(actionName ?? ("Delete " + (items.count == 1 ? "Event" : "Events")), before:deleted, after:[])
             deletionAnimationID += 1
-            selected = []; reload()
+            selected = []; reload(rebuildStore:true)
             status = "Deleted \(items.count) event\(items.count == 1 ? "" : "s") · ⌘Z to undo"
             return true
         } catch {
-            store.reset(); reload()
+            store.reset(); reload(rebuildStore:true)
             message = "Couldn’t delete the events. " + error.localizedDescription
             return false
         }
     }
     func resizeChange(_ event: CalendarEntry, startEdge: Bool, minutes: Int) -> EventChange {
         var floating = Calendar.current
-        if let zone = ekEvents[event.id]?.timeZone { floating.timeZone = zone }
+        if let zone = liveEvent(for:event)?.timeZone { floating.timeZone = zone }
         return CalendarMath.resized(event,startEdge:startEdge,minutes:minutes,calendar:floating)
     }
     @discardableResult func resizeEvent(_ id: String, startEdge: Bool, minutes: Int) -> Bool {
@@ -835,6 +1033,33 @@ enum CalendarMath {
             status = "Event resized · ⌘Z to undo"; return true
         }
         return false
+    }
+    @discardableResult func resizeSharedBoundary(earlier: CalendarEntry, later: CalendarEntry, minutes: Int) -> Bool {
+        guard minutes != 0 else { return false }
+        let changes = CalendarMath.sharedBoundaryChanges(earlier:earlier,later:later,minutes:minutes)
+        guard changes.count == 2, changes[0].end != earlier.end else { return false }
+        if live && (earlier.recurring || later.recurring || earlier.hasGuests || later.hasGuests) {
+            let alert = NSAlert(); alert.messageText = "Move the shared event boundary?"
+            alert.informativeText = "Both events will change together. Only these occurrences of repeating events will change. Events with guests may send calendar updates."
+            alert.addButton(withTitle:"Save Changes"); alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        }
+        if apply(changes,actionName:"Resize Shared Boundary") != nil {
+            status = "Shared boundary moved · ⌘Z to undo"; return true
+        }
+        return false
+    }
+    func moveAllDayEvent(_ item:CalendarEntry,to start:Date,timed:Bool) {
+        guard item.writable, item.allDay else { return }
+        if live && (item.recurring || item.hasGuests) {
+            let alert = NSAlert(); alert.messageText = "Move this event?"
+            alert.informativeText = "Only this occurrence will change. Events with guests may send calendar updates."
+            alert.addButton(withTitle:"Move Event"); alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let days = max(1,calendar.dateComponents([.day],from:calendar.startOfDay(for:item.start),to:calendar.startOfDay(for:item.end)).day ?? 1)
+        let end = timed ? start.addingTimeInterval(3600) : calendar.date(byAdding:.day,value:days,to:start)!
+        _ = apply([EventChange(entry:item,start:start,end:end,allDay:!timed)],actionName:"Move Event")
     }
     func move(minutes: Int) {
         guard minutes != 0, !selection.isEmpty else { return }
@@ -859,8 +1084,7 @@ enum CalendarMath {
             if live {
                 var resolved: [(EventChange, EKEvent)] = []
                 for change in changes {
-                    let predicate = store.predicateForEvents(withStart: change.entry.start.addingTimeInterval(-1), end: change.entry.end.addingTimeInterval(1), calendars: nil)
-                    guard let event = store.events(matching: predicate).first(where: { key($0) == change.entry.id }), event.calendar.allowsContentModifications,
+                    guard let event = liveEvent(for:change.entry), event.calendar.allowsContentModifications,
                           event.startDate == change.entry.start, event.endDate == change.entry.end else {
                         throw NSError(domain: "CalendarStudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "An event changed or is no longer editable. Refresh and select the events again. No group move was saved."])
                     }
@@ -868,6 +1092,7 @@ enum CalendarMath {
                 }
                 before = resolved.map { EventSnapshot($0.1,entry:entry($0.1),occurrenceOnly:true) }
                 for (change, event) in resolved {
+                    if let allDay = change.allDay { event.isAllDay = allDay }
                     event.startDate = change.start; event.endDate = change.end
                     try store.save(event, span: .thisEvent, commit: false)
                 }
@@ -879,14 +1104,15 @@ enum CalendarMath {
                     guard let index = sampleEntries.firstIndex(where: { $0.id == change.entry.id }) else { continue }
                     before.append(snapshot(sampleEntries[index]))
                     sampleEntries[index].start = change.start; sampleEntries[index].end = change.end
+                    if let allDay = change.allDay { sampleEntries[index].allDay = allDay }
                     after.append(snapshot(sampleEntries[index]))
                     inverse.append(EventChange(entry: sampleEntries[index], start: change.entry.start, end: change.entry.end))
                 }
             }
             record(actionName,before:before,after:after)
-            reload(); selected = Set(inverse.map { $0.entry.id })
+            reload(rebuildStore:true); selected = Set(inverse.map { $0.entry.id })
             return inverse
-        } catch { store.reset(); reload(); message = "Couldn’t save the change. \(error.localizedDescription)"; return nil }
+        } catch { store.reset(); reload(rebuildStore:true); message = "Couldn’t save the change. \(error.localizedDescription)"; return nil }
     }
     private var copiedEvents: [EventSnapshot] = []
     private var copiedPasteboardChange = -1
@@ -916,8 +1142,8 @@ enum CalendarMath {
             for task in tasks {
                 guard let source = self.calendar(for:task) ?? creationCalendar else { continue }
                 let end = start.addingTimeInterval(Double(task.minutes)*60)
-                let item = CalendarEntry(id:UUID().uuidString,title:task.title,start:start,end:end,calendarID:source.id,color:source.color,notes:task.notes)
-                var snapshot = EventSnapshot(entry:item); snapshot.notes = task.notes
+                let item = CalendarEntry(id:UUID().uuidString,title:task.title,start:start,end:end,calendarID:source.id,color:source.color,notes:task.notes,url:task.url ?? "")
+                var snapshot = EventSnapshot(entry:item); snapshot.notes = task.notes; snapshot.url = task.url.flatMap(URL.init(string:))
                 copies.append(snapshot); start = end
             }
             copiedEvents = copies; copiedPasteboardChange = NSPasteboard.general.changeCount
@@ -936,17 +1162,19 @@ enum CalendarMath {
                 var item = source.entry
                 item.id = UUID().uuidString; item.start = item.start.addingTimeInterval(offset); item.end = item.end.addingTimeInterval(offset)
                 item.calendarID = destination.id; item.color = destination.color; item.writable = true
-                item.recurring = false; item.hasGuests = false; item.invitationStatus = .none
+                item.recurring = false; item.hasGuests = false; item.declinedGuests = []; item.guestResponses = GuestResponseSummary(); item.invitationStatus = .none
                 if live {
                     guard let calendar = store.calendar(withIdentifier:destination.id), calendar.allowsContentModifications else { throw NSError(domain:"Calendar",code:1) }
                     let event = EKEvent(eventStore:store)
-                    source.apply(to:event,calendar:calendar)
+                    var copy = source
+                    copy.capturesRecurrence = false
+                    copy.apply(to:event,calendar:calendar,detached:true)
                     event.startDate = item.start; event.endDate = item.end
                     event.recurrenceRules = nil
                     try store.save(event,span:.thisEvent,commit:false)
                     after.append(EventSnapshot(event,entry:entry(event)))
                 } else {
-                    var details = source.draft ?? EventDraft(original:nil,title:item.title,start:item.start,end:item.end,calendarID:item.calendarID,allDay:item.allDay)
+                    var details = source.draft ?? EventDraft(original:nil,title:item.title,start:item.start,end:item.end,calendarID:item.calendarID,allDay:item.allDay,url:source.url?.absoluteString ?? item.url)
                     details.original = item; details.start = item.start; details.end = item.end; details.calendarID = item.calendarID; details.repeatSchedule = .never
                     after.append(EventSnapshot(entry:item,draft:details))
                 }
@@ -954,12 +1182,12 @@ enum CalendarMath {
             if live { try store.commit() }
             else { for item in after { sampleEntries.append(item.entry); sampleDetails[item.entry.id] = item.draft } }
             record("Paste Events",before:[],after:after)
-            reload(); selected = Set(after.map { $0.entry.id })
+            reload(rebuildStore:true); selected = Set(after.map { $0.entry.id })
         } catch { if live { store.reset() }; reload(); message = "Couldn’t paste events. \(error.localizedDescription)" }
     }
     private func clearHistory() { undoHistory = []; redoHistory = []; historyHandles = [:]; bankHistoryHandles = [:] }
     private func snapshot(_ item: CalendarEntry) -> EventSnapshot {
-        if live, let event = ekEvents[item.id] { return EventSnapshot(event,entry:item) }
+        if live, let event = liveEvent(for:item) { return EventSnapshot(event,entry:item) }
         return EventSnapshot(entry:item, draft:sampleDetails[item.id])
     }
     private func handle(for id: String) -> EventHandle {
@@ -1060,7 +1288,7 @@ enum CalendarMath {
                     } else { change.handle.id = nil }
                 }
             }
-            reload(); selected = Set(action.changes.compactMap { $0.handle.id })
+            reload(rebuildStore:true); selected = Set(action.changes.compactMap { $0.handle.id })
             return true
         } catch {
             if live { store.reset() }
@@ -1068,7 +1296,7 @@ enum CalendarMath {
             for change in restoredBank.reversed() {
                 do { try bank.restore(change,undo:!undo) } catch { rollbackFailed = true }
             }
-            reload()
+            reload(rebuildStore:true)
             message = "Couldn’t " + (undo ? "undo" : "redo") + " this change. " + error.localizedDescription
             if rollbackFailed { message! += " The bank rollback also failed. Check the bank before trying again." }
             return false
@@ -1105,6 +1333,7 @@ enum CalendarMath {
                 event.endDate = date.addingTimeInterval(Double(task.minutes)*60)
                 event.calendar = calendar
                 event.notes = task.notes
+                event.url = task.url.flatMap(URL.init(string:))
                 try self.store.save(event,span:.thisEvent,commit:true)
                 self.visible.insert(source.id)
                 scheduledEvent = EventSnapshot(event,entry:self.entry(event))
@@ -1113,7 +1342,7 @@ enum CalendarMath {
             if let scheduledEvent {
                 recordScheduledBankTask(previousTask:previousTask,event:scheduledEvent,taskID:id)
             }
-            reload()
+            reload(rebuildStore:true)
             status = "Task scheduled · removed from Event Bank"
             return true
         } catch {
@@ -1121,7 +1350,7 @@ enum CalendarMath {
                 if let scheduledEvent {
                     recordScheduledBankTask(previousTask:previousTask,event:scheduledEvent,taskID:id)
                 }
-                reload(); status = "Task scheduled · bank sync pending"
+                reload(rebuildStore:true); status = "Task scheduled · bank sync pending"
                 message = "The event is on your calendar. Its removal from the bank will sync when the folder is available again."
                 return true
             }
@@ -1153,7 +1382,7 @@ enum CalendarMath {
             var resolved: [EKEvent] = []
             if live {
                 for item in items {
-                    guard let event = ekEvents[item.id], event.refresh(), event.calendar.allowsContentModifications,
+                    guard let event = liveEvent(for:item), event.refresh(), event.calendar.allowsContentModifications,
                           event.startDate == item.start, event.endDate == item.end else {
                         throw NSError(domain:"EventBank",code:3,userInfo:[NSLocalizedDescriptionKey:"An event changed. Refresh and drag it again."])
                     }
@@ -1167,7 +1396,7 @@ enum CalendarMath {
                 let event = resolved.first(where:{ key($0) == item.id })
                 var notes = live ? (event?.notes ?? "") : item.notes
                 if let location = live ? (event?.location ?? event?.structuredLocation?.title) : item.location, !location.isEmpty { notes += (notes.isEmpty ? "" : "\n\n") + "Location: " + location }
-                let task = BankTask(title:item.title,minutes:max(1,Int(ceil(item.end.timeIntervalSince(item.start)/60))),calendarID:source.id,calendarTitle:source.title,account:source.account,notes:notes)
+                let task = BankTask(title:item.title,minutes:max(1,Int(ceil(item.end.timeIntervalSince(item.start)/60))),calendarID:source.id,calendarTitle:source.title,account:source.account,notes:notes,url:live ? event?.url?.absoluteString : (sampleDetails[item.id]?.url ?? (item.url.isEmpty ? nil : item.url)))
                 // Persist the unscheduled task before removing the original event.
                 try bank.save(task); saved.append(task.id)
                 let insertion = bank.tasks.contains(where:{ $0.id == target }) ? target : nil
@@ -1181,7 +1410,7 @@ enum CalendarMath {
             calendarRemoved = true
             record("Move to Event Bank",before:removed,after:[])
             undoHistory[undoHistory.count-1].bankChanges = saved.map { bankRestoration(before:nil,after:bank.records[$0]) }
-            selected = []; reload()
+            selected = []; reload(rebuildStore:true)
             status = "Moved \(items.count) event\(items.count == 1 ? "" : "s") to Event Bank"
             return true
         } catch {
@@ -1190,7 +1419,7 @@ enum CalendarMath {
             if !calendarRemoved {
                 for id in saved { do { try bank.remove(id) } catch { rollbackFailed = true } }
             }
-            reload()
+            reload(rebuildStore:true)
             message = "Couldn’t move to the bank. The original events remain on your calendar. " + error.localizedDescription
             if rollbackFailed { message! += " Some bank copies could not be removed; check the bank before scheduling them." }
             return false
@@ -1199,10 +1428,10 @@ enum CalendarMath {
     var creationPreview: CalendarEntry? {
         guard let draft, draft.original == nil, draft.end > draft.start,
               let source = sources.first(where:{ $0.id == draft.calendarID }) else { return nil }
-        return CalendarEntry(id:"draft-"+draft.id.uuidString,title:draft.title.isEmpty ? "New Event" : draft.title,start:draft.start,end:draft.end,calendarID:source.id,color:source.color,allDay:draft.allDay,notes:draft.notes,location:draft.location)
+        return CalendarEntry(id:"draft-"+draft.id.uuidString,title:draft.title.isEmpty ? "New Event" : draft.title,start:draft.start,end:draft.end,calendarID:source.id,color:source.color,allDay:draft.allDay,notes:draft.notes,location:draft.location,url:draft.url,originalTimeZoneID:draft.timeZoneID)
     }
     func respondInAppleCalendar(_ item: CalendarEntry) {
-        guard live, let event = ekEvents[item.id], let uid = event.calendarItemExternalIdentifier else {
+        guard live, let event = liveEvent(for:item), let uid = event.calendarItemExternalIdentifier else {
             message = "This invitation is unavailable. Refresh your calendars and try again."; return
         }
         func literal(_ value: String) -> String {
@@ -1254,7 +1483,7 @@ enum CalendarMath {
         draft = EventDraft(start:start,end:local.date(byAdding:.day,value:1,to:final)!,calendarID:source.id,allDay:true,timeZoneID:"")
     }
     func eventAttendees(for id: String?) -> [EventAttendee] {
-        guard let id, let event = ekEvents[id] else { return [] }
+        guard let id, let item = entries.first(where:{ $0.id == id }), let event = liveEvent(for:item) else { return [] }
         let organizerURL = event.organizer?.url.absoluteString.lowercased()
         var participants = event.attendees ?? []
         if let organizer = event.organizer, !participants.contains(where:{ $0.url.absoluteString.lowercased() == organizerURL }) { participants.insert(organizer,at:0) }
@@ -1269,9 +1498,9 @@ enum CalendarMath {
     }
     func edit(_ event: CalendarEntry, anchorInWindow: NSRect? = nil) {
         editorAnchorInWindow = anchorInWindow
-        let ek = ekEvents[event.id]
+        let ek = live ? liveEvent(for:event) : nil
         if !live, var saved = sampleDetails[event.id] { saved.original = event; saved.id = UUID(); draft = saved; return }
-        draft = EventDraft(original: event, title: event.title, start: event.start, end: event.end, calendarID: event.calendarID, allDay: event.allDay, location: ek?.location ?? "", notes: ek?.notes ?? "",url:ek?.url?.absoluteString ?? "",timeZoneID:ek?.timeZone?.identifier ?? "",repeatSchedule:event.recurring ? .unchanged : .never)
+        draft = EventDraft(original: event, title: event.title, start: event.start, end: event.end, calendarID: event.calendarID, allDay: event.allDay, location: ek?.location ?? event.location, notes: ek?.notes ?? event.notes,url:ek?.url?.absoluteString ?? event.url,timeZoneID:ek?.timeZone?.identifier ?? "",repeatSchedule:event.recurring ? .unchanged : .never)
     }
     func save(_ draft: EventDraft) -> Bool {
         guard draft.original?.writable != false else { return false }
@@ -1287,7 +1516,7 @@ enum CalendarMath {
                 guard let calendar = store.calendar(withIdentifier: draft.calendarID), calendar.allowsContentModifications else { message = "Choose an editable calendar."; return false }
                 let event: EKEvent
                 if let original = draft.original {
-                    guard let existing = ekEvents[original.id], existing.refresh(), existing.startDate == original.start, existing.endDate == original.end else { message = "This event changed. Close the editor and open it again."; return false }
+                    guard let existing = liveEvent(for:original), existing.refresh(), existing.startDate == original.start, existing.endDate == original.end else { message = "This event changed. Close the editor and open it again."; return false }
                     event = existing
                 } else { event = EKEvent(eventStore: store) }
                 if draft.original != nil { before = [EventSnapshot(event,entry:entry(event),occurrenceOnly:!changesSeries)] }
@@ -1313,7 +1542,7 @@ enum CalendarMath {
                 }
             } else {
                 let source = sources.first(where: { $0.id == draft.calendarID })!
-                let event = CalendarEntry(id: draft.original?.id ?? UUID().uuidString, title: draft.title, start: draft.start, end: draft.end, calendarID: draft.calendarID, color: source.color, allDay: draft.allDay,notes:draft.notes,location:draft.location)
+                let event = CalendarEntry(id: draft.original?.id ?? UUID().uuidString, title: draft.title, start: draft.start, end: draft.end, calendarID: draft.calendarID, color: source.color, allDay: draft.allDay,notes:draft.notes,location:draft.location,url:draft.url,originalTimeZoneID:draft.timeZoneID)
                 if let old = sampleEntries.first(where:{ $0.id == event.id }) { before = [snapshot(old)] }
                 sampleEntries.removeAll { $0.id == event.id }; sampleEntries.append(event)
                 sampleDetails[event.id] = draft
@@ -1321,7 +1550,7 @@ enum CalendarMath {
             }
             let span: EKSpan = changesSeries || (draft.original == nil && draft.repeatSchedule != .never) ? .futureEvents : .thisEvent
             record(draft.original == nil ? "Add Event" : "Edit Event",before:before,after:after,span:span)
-            reload(); status = live ? "Event saved to your calendar" : "Sample event saved"; return true
-        } catch { store.reset(); reload(); message = error.localizedDescription; return false }
+            reload(rebuildStore:true); status = live ? "Event saved to your calendar" : "Sample event saved"; return true
+        } catch { store.reset(); reload(rebuildStore:true); message = error.localizedDescription; return false }
     }
 }

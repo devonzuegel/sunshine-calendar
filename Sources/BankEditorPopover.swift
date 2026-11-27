@@ -47,6 +47,7 @@ struct BankEditorPopover: NSViewRepresentable {
             }
         }
         func finish(cancel: Bool) {
+            guard NotionEditingRegistry.canClose(window:popover?.contentViewController?.view.window) else { return }
             guard cancel || commit() else { return }
             (popover?.contentViewController as? StablePopoverController)?.stopResizing()
             closing = true; popover?.close(); editing?.wrappedValue = nil
@@ -57,6 +58,7 @@ struct BankEditorPopover: NSViewRepresentable {
             committing = true
             defer { committing = false }
             guard popover?.contentViewController?.view.window?.makeFirstResponder(nil) != false else { return false }
+            guard NotionEditingRegistry.canClose(window:popover?.contentViewController?.view.window) else { return false }
             return session?.commit() ?? true
         }
         func popoverShouldClose(_ popover: NSPopover) -> Bool { closing || commit() }

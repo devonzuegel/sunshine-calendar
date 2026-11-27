@@ -11,6 +11,9 @@ struct WeatherTooltipData {
 }
 
 extension View {
+    func compactHelp(_ text: String, color: Color = .primary) -> some View {
+        background(AppTooltipAnchor(text:text,compact:true,compactColor:color)).accessibilityHint(text)
+    }
     func appHelp(_ text: String) -> some View {
         background(AppTooltipAnchor(text:text)).accessibilityHint(text)
     }
@@ -39,8 +42,10 @@ private struct AppTooltipAnchor: NSViewRepresentable {
     var zoneID: String? = nil
     var primaryZone = false
     var weather: WeatherTooltipData? = nil
+    var compact = false
+    var compactColor: Color = .primary
     func makeNSView(context: Context) -> AppTooltipTrackingView { AppTooltipTrackingView() }
-    func updateNSView(_ view: AppTooltipTrackingView, context: Context) { view.message = text; view.zoneID = zoneID; view.primaryZone = primaryZone; view.weather = weather }
+    func updateNSView(_ view: AppTooltipTrackingView, context: Context) { view.message = text; view.zoneID = zoneID; view.primaryZone = primaryZone; view.weather = weather; view.compact = compact; view.compactColor = compactColor }
     static func dismantleNSView(_ view: AppTooltipTrackingView, coordinator: ()) { AppTooltipPresenter.shared.hide(owner:view) }
 }
 
@@ -49,6 +54,8 @@ private final class AppTooltipTrackingView: NSView {
     var zoneID: String?
     var primaryZone = false
     var weather: WeatherTooltipData?
+    var compact = false
+    var compactColor: Color = .primary
     private var area: NSTrackingArea?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func updateTrackingAreas() {
@@ -65,6 +72,18 @@ private final class AppTooltipTrackingView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { AppTooltipPresenter.shared.hide(owner:self) }
+    }
+}
+
+private struct CompactTooltipBubble: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text).font(.system(size:11)).foregroundStyle(color)
+            .fixedSize().padding(.horizontal,6).padding(.vertical,3)
+            .background(Color(nsColor:.windowBackgroundColor),in:RoundedRectangle(cornerRadius:4))
+            .overlay(RoundedRectangle(cornerRadius:4).strokeBorder(Color.primary.opacity(0.18),lineWidth:0.5))
+            .padding(1)
     }
 }
 
@@ -305,7 +324,8 @@ private struct TimeZoneMapTooltip: View {
         let work = DispatchWorkItem { [weak self, weak view] in
             guard let self, let view, self.owner === view, let parent = view.window, parent.isKeyWindow else { return }
             let bubble: AnyView
-            if let weather = view.weather { bubble = AnyView(WeatherTooltipCard(data:weather)) }
+            if view.compact { bubble = AnyView(CompactTooltipBubble(text:text,color:view.compactColor)) }
+            else if let weather = view.weather { bubble = AnyView(WeatherTooltipCard(data:weather)) }
             else if let zoneID = view.zoneID { bubble = AnyView(TimeZoneMapTooltip(zoneID:zoneID,primary:view.primaryZone)) }
             else { bubble = AnyView(AppTooltipBubble(text:text)) }
             let content = NSHostingView(rootView:bubble)
@@ -332,7 +352,7 @@ private struct TimeZoneMapTooltip: View {
             self.panel = panel
         }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline:.now()+(view.weather == nil ? AppTooltipTiming.delay : 0.1),execute:work)
+        DispatchQueue.main.asyncAfter(deadline:.now()+(view.compact ? 0.2 : (view.weather == nil ? AppTooltipTiming.delay : 0.1)),execute:work)
     }
     func hide(owner view: AppTooltipTrackingView? = nil) {
         if let view, owner !== view { return }

@@ -22,7 +22,7 @@ Open `build/Sunshine Calendar.app`. It starts with sample calendars until full C
 - Command-click events to select or deselect them. Selecting an editable event sets its calendar as the default for new events and bank tasks until you select an event in another calendar.
 - Staggered overlapping events use layered cards with protected title labels; labels shift within the actual event bounds where space allows. Card heights follow duration, with compact text for short events.
 - Calendar dropdowns show the same calendar colors as the sidebar.
-- Drag any selected event to shift the entire group. Vertical movement snaps to 5 minutes (hold Shift for 1-minute precision); horizontal movement shifts by days.
+- Drag any selected event to shift the entire group. Vertical movement snaps to 15 minutes (hold Command for 5 minutes or Shift for 1-minute precision); horizontal movement shifts by days.
 - Command-minus / Command-plus (or Command-equals) adjust text size throughout the app in 10% steps, from 80% to 160%. Command-0 resets it. The View menu has the same controls, and your choice is remembered.
 - Command-Z undoes calendar and Event Bank actions; Shift-Command-Z redoes them. The Edit menu names the next action. Text fields keep normal typing undo.
 - Escape cancels a drag and clears selection.
@@ -95,3 +95,23 @@ Weather data: [Open-Meteo](https://open-meteo.com/), [forecast API documentation
 ## Calendar views
 
 The toolbar view selector offers Day, 2 Days, 3 Days, 4 Days, 5 Days, 6 Days, 7 Days (Week), Month Standard, Month Detailed, and Year. The selected view is remembered. Outside text fields and event editors, press 1–7 to select the corresponding number of days. Timeline views retain event dragging/resizing, all-day expansion, timezones, and overlays. Month Standard shows three event titles per day; Detailed shows up to six titles and times with taller rows. Overflow opens the day’s complete list. Double-click a month event to edit or empty day space to create; click a day number to open Day view. Year shows twelve month calendars with event dots; click a month heading for Month view or a date for Day view. Arrow navigation advances the selected number of days, one month, or one year.
+
+## Linked Notion pages
+
+Paste a Notion page URL into **Add a link or Notion page** in either event editor. The inline card has its own scrolling reader and an **Expand preview** control, so long pages remain readable without replacing local event notes. Choose **Edit page**, select a paragraph, heading, list item or checkbox, then use **Save to Notion**. These saves are separate from the calendar event’s Save button. Unsaved page edits block ordinary editor dismissal until saved or explicitly discarded. Each save checks the latest block before updating only that block; images, children, mentions, colored text and unsupported layout stay intact. Notion connections need Update content access to write. It supports text, headings, nested lists, checked tasks, code, tables, and common inline emphasis. Media is represented by its caption/type rather than downloading files. Open the page in Notion for editing or unsupported blocks.
+
+Choose **Connect Notion** on the card for one-time setup. Create a [Notion personal access token](https://www.notion.so/developers/tokens), or supply an integration token with access to the page. Sunshine validates the token before saving it in the Mac's Keychain. Credentials are not stored in bank records or preferences. The app reads through GET requests and saves explicitly edited blocks with PATCH requests to Notion’s official API. Private preview content uses an ephemeral network session and a one-minute, memory-only cache; disconnecting clears the reader and cache.
+
+The page URL is stored in the event's standard URL field (or the bank task's optional URL field), independently of notes. Links survive bank transfers, scheduling, clipboard actions, and undo. Existing bank files without URLs continue to load. A preview reads paginated content up to 1,000 blocks, six child levels, or 50 requests; a notice points to Notion when a safety limit is reached. Notion connection tests use a fake API and in-memory credentials, never the user's workspace or Keychain.
+
+### Notion Keychain approval across rebuilds
+
+Notion credentials are accessed by the signed `Sunshine Notion Connection` helper in `Contents/Helpers`. For self-signed applications, Keychain partition ACLs can pin individual executable hashes even when the app’s certificate-based designated requirement stays stable. The helper binary is therefore cached by its source and exact signing certificate and copied unchanged into UI rebuilds; an existing packaged copy also survives clearing the build cache. Changing the helper itself or signing certificate can require another approval.
+
+The helper verifies the live parent process is Sunshine signed by the same certificate before reading input or accessing Keychain. Sunshine verifies the helper’s signature before launching it. The helper uses hardened runtime, accepts only read/save/remove operations for this one credential, and exchanges data through private pipes, never arguments, preferences, environment variables, or logs. On the first build using the helper, macOS may ask once for **Always Allow**; the credential stays in Keychain and is not deleted or reset. Temporary unsigned builds cannot access this helper.
+
+## Privacy and local configuration
+
+Calendar events are read from EventKit on your Mac; your calendar exports, Event Bank records, Notion credentials and Pomodoro history do not belong in this repository. Notion tokens are stored in the macOS Keychain. Task creation requires configuring your own Tasks data-source ID in the app’s Notion connection settings; no personal workspace is supplied by default. Calendar ordering and focus history are stored in local preferences.
+
+The app contacts weather/geocoding/map services for enabled location features and Notion for explicitly linked pages. Do not commit your preference files, calendar exports, screen captures of real events, signing keys, or local build outputs. Demo material must use fictional data.

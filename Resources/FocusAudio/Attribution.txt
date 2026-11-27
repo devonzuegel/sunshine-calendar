@@ -1,0 +1,12 @@
+Rain.wav: Rain by ezwa (2008), public domain.
+Source: https://commons.wikimedia.org/wiki/File:Rain_(1).ogg
+Original source: pdsounds.org, recording 682.
+Converted from Ogg Vorbis to mono 44.1 kHz PCM; native playback applies a crossfade loop and EQ.
+This is independent audio, not a myNoise recording or an exact reproduction of myNoise.
+
+Additional CC0 stream recordings (public preview source, up to 90 seconds; AAC conversion and loudness normalization; playback crossfades the loop):
+ScottishStream.m4a: https://freesound.org/people/BurghRecords/sounds/446019/ — Creative Commons Zero (CC0).
+RainforestStream.m4a: https://freesound.org/people/EvilDavo/sounds/507155/ — Creative Commons Zero (CC0).
+DistantStream.m4a: https://freesound.org/people/Sclolex/sounds/324208/ — Creative Commons Zero (CC0).
+SmallStream.m4a: https://freesound.org/people/deadrobotmusic/sounds/687058/ — Creative Commons Zero (CC0).
+MountainStream.m4a: https://freesound.org/people/RealSquink/sounds/826443/ — Creative Commons Zero (CC0).

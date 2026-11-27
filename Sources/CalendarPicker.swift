@@ -1,6 +1,42 @@
 import SwiftUI
 import AppKit
 
+enum CalendarSourceOrder {
+    // Optional local ordering. No account names are embedded in the public defaults.
+    static var names: [String] { UserDefaults.standard.stringArray(forKey:"SunshineCalendarOrder") ?? ["Holidays in United States","Hours","Life","Future","Meetings","Work","Project tasks","Misc","Projects","Fun","Reading","Health","Writing","Lieblings","Shared plans","Family - Shared","Meeting availability [Demo]"] }
+    static func rank(_ title: String) -> Int {
+        let title = title.trimmingCharacters(in:.whitespacesAndNewlines)
+        return names.firstIndex { name in title == name || title.hasPrefix(name+" ") } ?? names.count
+    }
+    private static func rainbowKey(_ color: NSColor) -> (Int,CGFloat,CGFloat) {
+        guard let rgb = color.usingColorSpace(.deviceRGB) else { return (1,0,0) }
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        rgb.getHue(&hue,saturation:&saturation,brightness:&brightness,alpha:&alpha)
+        let neutral = saturation < 0.13 || brightness < 0.08
+        // Treat reds just below the hue wrap as red, rather than after magenta.
+        return (neutral ? 1 : 0,neutral ? 0 : (hue >= 0.97 ? 0 : hue),-brightness)
+    }
+    static func precedes(_ lhs: CalendarSource, _ rhs: CalendarSource) -> Bool {
+        if lhs.account.caseInsensitiveCompare(rhs.account) == .orderedSame,
+           ["google","icloud"].contains(lhs.account.lowercased()) {
+            let left = rainbowKey(lhs.color), right = rainbowKey(rhs.color)
+            if left != right { return left < right }
+            let order = lhs.title.localizedStandardCompare(rhs.title)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+        let left = rank(lhs.title), right = rank(rhs.title)
+        if left != right { return left < right }
+        let order = lhs.title.localizedStandardCompare(rhs.title)
+        return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+    }
+    static func sorted(_ sources: [CalendarSource]) -> [CalendarSource] {
+        sources.sorted {
+            if $0.account != $1.account { return $0.account.localizedStandardCompare($1.account) == .orderedAscending }
+            return precedes($0,$1)
+        }
+    }
+}
+
 struct CalendarPickerAccount: Identifiable {
     let account: String
     let sources: [CalendarSource]
@@ -15,10 +51,7 @@ struct CalendarPickerAccount: Identifiable {
             }
         }
         return Dictionary(grouping:matches,by:\.account).map { account,values in
-            Self(account:account,sources:values.sorted {
-                let order = $0.title.localizedStandardCompare($1.title)
-                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-            })
+            Self(account:account,sources:values.sorted(by:CalendarSourceOrder.precedes))
         }.sorted {
             let order = $0.title.localizedStandardCompare($1.title)
             return order == .orderedSame ? $0.account < $1.account : order == .orderedAscending
@@ -32,17 +65,21 @@ struct CalendarColorPicker: View {
     var compact = false
     @ObservedObject private var textSize = AppTextSize.shared
     @State private var showing = false
+    @Environment(\.colorScheme) private var scheme
     private var selected: CalendarSource? { sources.first { $0.id == selection } }
     var body: some View {
         Button { showing = true } label: {
-            HStack(spacing:6) {
+            HStack(spacing:compact ? 12 : 6) {
                 Circle().fill(selected.map { Color(nsColor:$0.color) } ?? .secondary)
-                    .frame(width:AppTextSize.points(11),height:AppTextSize.points(11))
+                    .frame(width:AppTextSize.points(14),height:AppTextSize.points(14))
                     .overlay { Circle().strokeBorder(Color.primary.opacity(0.08),lineWidth:0.5) }
                 if !compact { Text(selected?.title ?? "Choose a calendar").appFont(size:13).lineLimit(1) }
-                Image(systemName:"chevron.up.chevron.down").appFont(size:8,weight:.medium)
-            }.frame(minWidth:compact ? AppTextSize.points(42) : nil,minHeight:AppTextSize.points(26))
-        }.buttonStyle(.bordered).controlSize(.regular).disabled(sources.isEmpty)
+                Image(systemName:"chevron.up.chevron.down").appFont(size:compact ? 9 : 8,weight:.medium)
+            }.padding(.horizontal,AppTextSize.points(10))
+                .frame(minWidth:compact ? AppTextSize.points(56) : nil,minHeight:AppTextSize.points(compact ? 24 : 34))
+                .background((selected.map { Color(nsColor:$0.color) } ?? Color.secondary).opacity(scheme == .dark ? 0.22 : 0.14),in:RoundedRectangle(cornerRadius:AppTextSize.points(compact ? 6 : 8)))
+                .contentShape(RoundedRectangle(cornerRadius:AppTextSize.points(compact ? 6 : 8)))
+        }.buttonStyle(.plain).controlSize(.regular).disabled(sources.isEmpty)
             .accessibilityLabel("Calendar")
             .accessibilityValue(selected.map { $0.title+", "+$0.account } ?? "Choose a calendar")
             .appHelp(selected.map { $0.title+" · "+$0.account } ?? "Choose a calendar")
@@ -59,7 +96,7 @@ struct CalendarAccountPicker: View {
     var onCancel: () -> Void
     @ObservedObject private var textSize = AppTextSize.shared
     @State private var query = ""
-    @State private var collapsedAccounts: Set<String> = []
+    @State private var collapsedAccounts: Set<String> = ["Google","iCloud"]
     @State private var searchCollapsedAccounts: Set<String> = []
     @State private var highlighted: String?
     @State private var scrollTarget: String?
@@ -73,7 +110,8 @@ struct CalendarAccountPicker: View {
         // Keep the opening footprint throughout this presentation. Collapsing
         // sections or filtering must not make AppKit reposition the popover.
         let accounts = CalendarPickerAccount.sections(sources)
-        let content = AppTextSize.points(CGFloat(sources.count*28+accounts.count*32+8))
+        let visibleRows = accounts.filter { !collapsedAccounts.contains($0.account) }.reduce(0) { $0+$1.sources.count }
+        let content = AppTextSize.points(CGFloat(visibleRows*28+accounts.count*32+8))
         // Grow to fit every row; only the actual display bounds require scrolling.
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main
         let maximum = (screen?.visibleFrame.height ?? 900)-AppTextSize.points(90)-24
@@ -118,7 +156,8 @@ struct CalendarAccountPicker: View {
             .background(CalendarPickerKeyMonitor(handle:handleKey))
             .onAppear {
                 if initialListHeight == nil { initialListHeight = openingListHeight }
-                highlighted = sources.contains(where:{ $0.id == selection }) ? selection : sections.first?.sources.first?.id
+                let visibleSources = sections.filter { expanded($0.account) }.flatMap(\.sources)
+                highlighted = visibleSources.contains(where:{ $0.id == selection }) ? selection : visibleSources.first?.id
                 searchFocused = true
             }
             .onChange(of:query) { _,_ in

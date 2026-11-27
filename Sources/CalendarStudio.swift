@@ -3,7 +3,7 @@ import AppKit
 
 @main struct CalendarStudioApp: App {
     @ObservedObject private var textSize = AppTextSize.shared
-    init() { AppTextSize.shared.startKeyboardHandling() }
+    init() { AppTextSize.shared.startKeyboardHandling(); FocusMenuBarController.shared.start() }
     @StateObject private var model = CalendarModel()
     @AppStorage("sidebarVisible") private var sidebarVisible = true
     @AppStorage("eventBankCollapsed") private var bankCollapsed = false
@@ -22,6 +22,10 @@ import AppKit
         .windowToolbarStyle(.unifiedCompact)
         .commands {
             CalendarHistoryCommands(model:model)
+            CommandGroup(replacing:.help) {
+                Button("Keyboard Shortcuts…") { KeyboardShortcutsPresenter.shared.show() }
+                    .keyboardShortcut("/",modifiers:.command)
+            }
             CommandGroup(before:.appTermination) {
                 Button("Restart Sunshine Calendar") { AppRestart.restart(model:model) }
                     .keyboardShortcut("r",modifiers:[.command,.shift])
@@ -41,7 +45,7 @@ import AppKit
             }
             CommandGroup(replacing:.newItem) { Button("New Event") { model.newEvent() }.keyboardShortcut("n") }
             CommandMenu("Calendar") {
-                Button("Jump to Date…") {
+                Button("Command Palette…") {
                     if DateJumpPresenter.shared.isPresented { DateJumpPresenter.shared.dismiss(); return }
                     guard model.draft == nil, NSApp.keyWindow === NSApp.mainWindow, NSApp.mainWindow?.attachedSheet == nil else { return }
                     if let window = NSApp.mainWindow { DateJumpPresenter.shared.show(model:model,parent:window) }
@@ -58,7 +62,7 @@ import AppKit
                 Button("Today (T)") { model.today() }
                 Button("Previous Period") { model.navigate(-1) }.keyboardShortcut(.leftArrow,modifiers:.command)
                 Button("Next Period") { model.navigate(1) }.keyboardShortcut(.rightArrow,modifiers:.command)
-                Button("Refresh") { model.reload() }.keyboardShortcut("r")
+                Button("Refresh") { model.reload(rebuildStore:true) }.keyboardShortcut("r")
             }
         }
     }
@@ -155,6 +159,9 @@ struct CalendarRoot: View {
                 HStack {
                     Text("CALENDARS").appFont(size:10,weight:.semibold).foregroundStyle(.secondary)
                     Spacer()
+                    Button("Reset to default") { model.resetCalendarVisibilityToDefault() }
+                        .buttonStyle(.plain).appFont(size:9).foregroundStyle(.secondary)
+                        .appHelp("Restore your default calendar selection")
                     Button { model.toggleAllCalendarsHidden() } label: {
                         Image(systemName:model.calendarsHidden ? "eye.slash" : "eye")
                             .appFont(size:12).foregroundStyle(.secondary).frame(width:24,height:20)
@@ -237,6 +244,7 @@ struct CalendarRoot: View {
             }
             ToolbarItemGroup(placement:.primaryAction) {
                 HStack(spacing:10) {
+                    FocusToolbarButton(model:model)
                     ComparisonZoneMenu(model:model)
                     WeatherMenu(weather:model.weather,zoneID:model.primaryTimeZoneID,priorityZones:[model.primaryTimeZoneID]+model.comparisonTimeZones,refreshMac:{ model.daylight.refresh() })
                     DaylightMenu(daylight:model.daylight,displayTimeZone:model.primaryTimeZone)
@@ -402,12 +410,33 @@ struct QuietCalendarButtonStyle: ButtonStyle {
     }
 }
 
+private struct EventEditorContent: View {
+    @ObservedObject var session: EventEditorSession
+    let model: CalendarModel
+    let onClose: () -> Void
+    var body: some View {
+        EventEditor(model:model,draft:$session.draft,attendees:session.attendees,titleSuggestions:session.titleSuggestions,chooseTitle:session.chooseTitle,onClose:onClose)
+    }
+}
+
 struct EventEditor: View {
     @ObservedObject private var textSize = AppTextSize.shared
     @ObservedObject var model: CalendarModel
     @Binding var draft: EventDraft
+    let attendees: [EventAttendee]
+    var titleSuggestions: [String] = []
+    var chooseTitle: (String) -> Void = { _ in }
     var onClose: () -> Void
+    @StateObject private var notionCreation = NotionTaskCreationModel()
+    @State private var suggestionsRevealed = false
     @FocusState private var titleFocused: Bool
+    @FocusState private var linkFocused: Bool
+    @State private var notesRevealed = false
+    @State private var focusNotesOnReveal = false
+    @State private var linkRevealed = false
+    @State private var attendeesRevealed = false
+    private var showNotes: Bool { notesRevealed || !draft.notes.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    private var showLink: Bool { linkRevealed || !draft.url.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
     private var editorTimeZone: TimeZone { TimeZone(identifier:draft.timeZoneID) ?? .current }
     private var editorCalendar: Calendar { var calendar = Calendar.current; calendar.timeZone = editorTimeZone; return calendar }
     private var displayedEndDate: Binding<Date> {
@@ -417,6 +446,15 @@ struct EventEditor: View {
     private var readOnly: Bool { draft.original?.writable == false }
     private var hairline: Color { Color.primary.opacity(0.09) }
 
+    private func completionText(_ title:String) -> Text {
+        let query = draft.title.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !query.isEmpty, let range = title.range(of:query,options:[.caseInsensitive,.diacriticInsensitive]) else {
+            return Text(title).fontWeight(.medium)
+        }
+        return Text(String(title[..<range.lowerBound])).fontWeight(.medium)
+            + Text(String(title[range])).fontWeight(.regular)
+            + Text(String(title[range.upperBound...])).fontWeight(.medium)
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
             if readOnly {
@@ -440,17 +478,60 @@ struct EventEditor: View {
                         .appFont(size:20,weight:.semibold).lineLimit(nil)
                         .fixedSize(horizontal:false,vertical:true).layoutPriority(1)
                         .focused($titleFocused)
+                        .onChange(of:titleSuggestions) { _,titles in
+                            if titleFocused && !titles.isEmpty { suggestionsRevealed = true }
+                        }
+                        .onChange(of:titleFocused) { _,focused in
+                            suggestionsRevealed = focused && !titleSuggestions.isEmpty
+                        }
                     CalendarColorPicker(sources:readOnly ? model.sources : model.sources.filter(\.writable),selection:$draft.calendarID,compact:true)
-                        .frame(width:AppTextSize.points(66),height:AppTextSize.points(34)).appHelp("Choose calendar")
+                        .frame(width:AppTextSize.points(56),height:AppTextSize.points(24)).appHelp("Choose calendar")
                 }.disabled(readOnly)
+                if titleFocused && suggestionsRevealed && !readOnly {
+                    VStack(alignment:.leading,spacing:2) {
+                        Divider()
+                        Text("Suggested completions").appFont(size:9).foregroundStyle(.secondary)
+                            .padding(.horizontal,7).padding(.top,5)
+                        ForEach(Array(titleSuggestions.prefix(4).enumerated()),id:\.offset) { index,title in
+                            Button { chooseTitle(title); titleFocused = true } label: {
+                                HStack(spacing:7) {
+                                    completionText(title).lineLimit(2)
+                                    Spacer(minLength:0)
+                                    if index == 0 {
+                                        Text("Fill title").appFont(size:9).foregroundStyle(.secondary)
+                                    }
+                                }.appFont(size:11).padding(.horizontal,7)
+                                    .frame(maxWidth:.infinity,alignment:.leading)
+                                    .frame(height:AppTextSize.points(32)).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("Fill title: " + title)
+                        }
+                        if titleSuggestions.isEmpty {
+                            Text("No matching titles").appFont(size:11).foregroundStyle(.secondary)
+                                .padding(.horizontal,7).frame(height:AppTextSize.points(32))
+                        }
+                        Spacer(minLength:0)
+                        Divider().padding(.top,5)
+                    }
+                    // Keep one footprint as asynchronous matches change. Only
+                    // entering/leaving title editing changes the panel height.
+                    .frame(height:AppTextSize.points(162),alignment:.top)
+                    .transaction { $0.animation = nil; $0.disablesAnimations = true }
+                }
                 HStack(spacing:8) {
-                    if let directions = LocationDirections.url(for:draft.location) {
+                    if let url = LocationDirections.webURL(for:draft.location) {
+                        Button { NSWorkspace.shared.open(url) } label: {
+                            Image(systemName:"link").appFont(size:17).foregroundStyle(.secondary).frame(width:AppTextSize.points(18))
+                        }.buttonStyle(.plain).accessibilityLabel("Open web link").appHelp("Open this link in your browser")
+                    } else if let directions = LocationDirections.url(for:draft.location) {
                         Button { NSWorkspace.shared.open(directions) } label: { EventFieldIcon(name:"map-pin") }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Directions to "+draft.location+" in Google Maps")
                             .appHelp("Directions in Google Maps from your current location")
                     } else { EventFieldIcon(name:"map-pin") }
                     EventLocationField(location:$draft.location,coordinate:model.daylight.coordinate).disabled(readOnly)
+                }
+                if EventLocationMaps.isAddress(draft.location) {
+                    EventLocationMap(location:draft.location,coordinate:model.daylight.coordinate)
                 }
             }.textFieldStyle(.plain).zIndex(10)
 
@@ -486,23 +567,55 @@ struct EventEditor: View {
                 }
             }.appFont(size:13).frame(maxWidth:.infinity,alignment:.leading).disabled(readOnly)
 
-            VStack(spacing:0) {
-                HStack(alignment:.top,spacing:8) {
-                    EventFieldIcon(name:"link-2")
-                    TextField("Add a link",text:$draft.url)
-                }.padding(10)
-                Divider().padding(.leading,34)
-                HStack(alignment:.top,spacing:8) {
-                    EventFieldIcon(name:"sticky-note")
-                    RichNotesEditor(notes:$draft.notes)
-                }.padding(10)
-            }.appFont(size:13).textFieldStyle(.plain)
-                .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
-                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
-                .disabled(readOnly)
-
-            if draft.original != nil {
-                EventAttendeeSection(attendees:model.eventAttendees(for:draft.original?.id))
+            if (!readOnly && (!showNotes || !showLink)) || (draft.original != nil && attendees.isEmpty && !attendeesRevealed) {
+                HStack(spacing:8) {
+                    if !readOnly && !showNotes {
+                        EventDetailAddButton("Notes",systemImage:"doc.text") { titleFocused = false; focusNotesOnReveal = true; notesRevealed = true }
+                    }
+                    if draft.original != nil && attendees.isEmpty && !attendeesRevealed {
+                        EventDetailAddButton("Attendees",systemImage:"person.2") { attendeesRevealed = true }
+                    }
+                    if !readOnly && !showLink {
+                        EventDetailAddButton("Link",systemImage:"link") { titleFocused = false; linkRevealed = true; linkFocused = true }
+                    }
+                }
+            }
+            if !readOnly && NotionPageLink.linkedPage(url:draft.url,location:draft.location) == nil {
+                NotionTaskCreationAction(title:draft.title,notes:draft.notes,onCreated:{ link in
+                    var value = draft
+                    NotionTaskLinking.attach(link,to:&value.url,notes:&value.notes)
+                    draft = value
+                },creation:notionCreation)
+            }
+            if showLink || showNotes || NotionPageLink.linkedPage(url:draft.url,location:draft.location) != nil {
+                VStack(spacing:0) {
+                    if showLink {
+                        HStack(alignment:.top,spacing:8) {
+                            EventFieldIcon(name:"link-2")
+                            TextField("Add a link or Notion page",text:$draft.url).disabled(readOnly).focused($linkFocused)
+                        }.padding(10)
+                    }
+                    if let link = NotionPageLink.linkedPage(url:draft.url,location:draft.location) {
+                        if showLink { Divider() }
+                        NotionInlinePreview(link:link,embedded:true).id(link.id)
+                    } else if NotionPageLink.isNotionURL(draft.url) || NotionPageLink.isNotionURL(draft.location) {
+                        NotionLinkHint().padding(.horizontal,10).padding(.bottom,10)
+                    }
+                    if showNotes {
+                        if showLink || NotionPageLink.linkedPage(url:draft.url,location:draft.location) != nil { Divider().padding(.leading,34) }
+                        HStack(alignment:.top,spacing:8) {
+                            EventFieldIcon(name:"sticky-note")
+                            RichNotesEditor(notes:$draft.notes,focusOnAppear:focusNotesOnReveal).disabled(readOnly)
+                        }.padding(10)
+                    }
+                }.appFont(size:13).textFieldStyle(.plain)
+                    .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
+                    .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
+            } else if NotionPageLink.isNotionURL(draft.location) {
+                NotionLinkHint()
+            }
+            if draft.original != nil && (!attendees.isEmpty || attendeesRevealed) {
+                EventAttendeeSection(attendees:attendees)
             }
 
             if !readOnly && draft.original?.recurring == true {
@@ -515,15 +628,15 @@ struct EventEditor: View {
                 Spacer()
                 Button(readOnly ? "Done" : "Cancel") { onClose() }.keyboardShortcut(.cancelAction)
                 if !readOnly {
-                Button("Save") { if model.save(draft) { onClose() } }
+                Button("Save") { if NotionEditingRegistry.canClose(window:NSApp.keyWindow), model.save(draft) { onClose() } }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                     .tint(model.sources.first(where:{ $0.id == draft.calendarID }).map { Color(nsColor:$0.color) })
                     .disabled(draft.original?.writable == false || draft.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || draft.end <= draft.start)
                 }
             }.controlSize(.regular)
-        }.padding(20).appFont(size:13).frame(width:AppTextSize.points(400)).fixedSize(horizontal:false,vertical:true)
+        }.disabled(notionCreation.creating).padding(20).appFont(size:13).frame(width:AppTextSize.points(400)).fixedSize(horizontal:false,vertical:true)
             .background(Color(nsColor:.windowBackgroundColor))
-            .onAppear { titleFocused = !readOnly }
+            .onAppear { notesRevealed = showNotes; linkRevealed = showLink; titleFocused = !readOnly }
             .onExitCommand { onClose() }
     }
 }
@@ -695,6 +808,7 @@ struct EventEditorPopover: NSViewRepresentable {
         var popover: NSPopover?
         var presentedID: UUID?
         private var initialDraft: EventDraft?
+        private var session: EventEditorSession?
         private var savingOnDismiss = false
         private var escapeMonitor: Any?
         deinit { if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) } }
@@ -702,6 +816,7 @@ struct EventEditorPopover: NSViewRepresentable {
         func present(in view: NSView) {
             guard let draft = model.draft else {
                 guard !savingOnDismiss else { return }
+                session?.stop()
                 (popover?.contentViewController as? StablePopoverController)?.stopResizing()
                 popover?.close(); popover = nil; presentedID = nil; return
             }
@@ -712,10 +827,9 @@ struct EventEditorPopover: NSViewRepresentable {
             panel.animates = true
             panel.delegate = self
             initialDraft = draft
-            let editingDraft = Binding<EventDraft>(get:{ [weak self] in self?.model.draft ?? draft },set:{ [weak self] value in
-                if self?.model.draft != nil { self?.model.draft = value }
-            })
-            let hosting = StablePopoverController(content:EventEditor(model:model,draft:editingDraft,onClose:{ [weak self] in
+            let session = EventEditorSession(model:model,draft:draft)
+            self.session = session
+            let hosting = StablePopoverController(content:EventEditorContent(session:session,model:model,onClose:{ [weak self] in
                 self?.closeEditor()
             }),popover:panel)
             panel.contentViewController = hosting
@@ -740,11 +854,14 @@ struct EventEditorPopover: NSViewRepresentable {
             }
         }
         private func closeEditor() {
+            guard NotionEditingRegistry.canClose(window:popover?.contentViewController?.view.window) else { return }
+            session?.stop()
             (popover?.contentViewController as? StablePopoverController)?.stopResizing()
             model.draft = nil
             popover?.close()
         }
         func popoverWillClose(_ notification: Notification) {
+            session?.stop()
             (popover?.contentViewController as? StablePopoverController)?.stopResizing()
         }
         func popoverShouldClose(_ popover: NSPopover) -> Bool {
@@ -754,7 +871,8 @@ struct EventEditorPopover: NSViewRepresentable {
             guard model.draft != nil else { return true }
             // Commit an active date/text field before reading its bound value.
             guard popover.contentViewController?.view.window?.makeFirstResponder(nil) != false else { return false }
-            guard let edited = model.draft else { return true }
+            guard NotionEditingRegistry.canClose(window:popover.contentViewController?.view.window) else { return false }
+            guard let edited = session?.draft else { return true }
             if edited.original?.writable == false || (edited.original != nil && initialDraft.map { edited.hasSameContent(as:$0) } == true) {
                 model.draft = nil; return true
             }
@@ -768,6 +886,7 @@ struct EventEditorPopover: NSViewRepresentable {
         func popoverDidClose(_ notification: Notification) {
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor); self.escapeMonitor = nil }
             if model.draft?.id == presentedID { model.draft = nil }
+            session?.stop(); session = nil
             popover = nil; presentedID = nil; initialDraft = nil
         }
     }
@@ -818,15 +937,16 @@ struct ComparisonZoneMenu: View {
     }
     private func slot(_ title: String, selection: String?, primary: Bool, index: Int = 0) -> some View {
         let slotID = primary ? 0 : index+1
+        let hidden = selection.map { model.hiddenComparisonTimeZones.contains($0) } ?? false
         return HStack(spacing:10) {
             HStack(spacing:8) {
                 VStack(alignment:.leading,spacing:6) {
-                    Text(title).appFont(size:10).foregroundStyle(.secondary)
+                    Text(title+(hidden ? " · Hidden" : "")).appFont(size:10).foregroundStyle(.secondary)
                     HStack(spacing:5) {
                         if selection == nil { Image(systemName:"plus.circle").foregroundStyle(.secondary) }
                         Text(selection.map(name) ?? "Add a timezone")
                             .appFont(size:14,weight:selection == nil ? .regular : .medium)
-                            .foregroundStyle(selection == nil ? Color.secondary : Color.primary)
+                            .foregroundStyle(selection == nil || hidden ? Color.secondary : Color.primary)
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 if selection != nil {
@@ -834,7 +954,18 @@ struct ComparisonZoneMenu: View {
                 }
             }.contentShape(Rectangle()).gesture(cardDrag(selection))
                 .appHelp(selection == nil ? "Choose a timezone using the arrow" : "Drag to swap timezone positions")
+            if !primary, let selection {
+                Button { model.toggleComparisonTimeZoneVisibility(selection) } label: {
+                    Image(systemName:hidden ? "eye.slash" : "eye").appFont(size:12).foregroundStyle(.secondary).frame(width:24,height:32).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel((hidden ? "Show " : "Hide ")+name(selection))
+                    .appHelp(hidden ? "Show this timezone again" : "Hide this timezone without removing it")
+            }
             Menu {
+                if !primary, let selection {
+                    Button(hidden ? "Show Time Zone" : "Hide Time Zone") { model.toggleComparisonTimeZoneVisibility(selection) }
+                    Divider()
+                }
                 if !primary { Button("None") { model.setComparisonZone(nil,at:index) }; Divider() }
                 ForEach(favorites,id:\.self) { id in choice(id,primary:primary,index:index,selected:selection) }
                 Button("All Time Zones… · Map / List") { browsingSlot = primary ? -1 : index }
@@ -866,9 +997,22 @@ struct ComparisonZoneMenu: View {
             HStack { Text(name(id)); if selected == id { Image(systemName:"checkmark") } }
         }.disabled(!primary && id == model.primaryTimeZoneID)
     }
+    private var primaryZoneChip: String {
+        let abbreviation = model.primaryTimeZone.abbreviation(for:Date()) ?? model.primaryTimeZoneID
+        let generic = ["PST":"PT","PDT":"PT","EST":"ET","EDT":"ET","CST":"CT","CDT":"CT","MST":"MT","MDT":"MT"]
+        return generic[abbreviation] ?? abbreviation
+    }
     var body: some View {
-        Button { showing.toggle() } label: { ToolbarControlLabel(symbol:"globe",title:"Zones") }
-            .appHelp("Choose the primary calendar timezone and two comparisons")
+        Button { showing.toggle() } label: {
+            HStack(spacing:AppTextSize.points(4)) {
+                ToolbarControlLabel(symbol:"globe",title:"Zones",horizontalPadding:0)
+                Text(primaryZoneChip)
+                    .appFont(size:11,weight:.medium)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Primary time zone: " + name(model.primaryTimeZoneID))
+            }
+        }
+            .appHelp("Primary time zone: " + name(model.primaryTimeZoneID) + ". Choose calendar time zones.")
             .popover(isPresented:$showing,arrowEdge:.bottom) {
                 VStack(alignment:.leading,spacing:10) {
                     Text("Time Zones").appFont(size:15,weight:.semibold)
@@ -876,7 +1020,7 @@ struct ComparisonZoneMenu: View {
                     ForEach(0..<2,id:\.self) { index in
                         slot("Comparison \(index+1)",selection:index < model.comparisonTimeZones.count ? model.comparisonTimeZones[index] : nil,primary:false,index:index)
                     }
-                    Text("Drag cards to swap their roles. The primary zone controls the calendar’s times.")
+                    Text("Drag cards to swap their roles. Use the eye to hide a comparison without removing it. The primary zone controls the calendar’s times.")
                         .appFont(size:10).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }.padding(14).frame(width:AppTextSize.points(310))
                     .coordinateSpace(name:"timezoneCards")

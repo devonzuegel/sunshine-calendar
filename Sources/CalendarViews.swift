@@ -86,15 +86,16 @@ struct CalendarMonthOverview: View {
     private func resetScroll() {
         let target = CalendarViewDates.monthGridStart(model.anchor,calendar:model.calendar)
         weeks = (-26...30).map { model.calendar.date(byAdding:.weekOfYear,value:$0,to:target)! }
-        loadEvents()
         scrollWeek = target
+        loadEvents()
     }
     private func loadEvents() {
-        guard let first = weeks.first, let last = weeks.last else { return }
-        model.loadMonthScrollRange(start:first,end:model.calendar.date(byAdding:.day,value:7,to:last)!)
+        let visible = scrollWeek ?? CalendarViewDates.monthGridStart(model.anchor,calendar:model.calendar)
+        model.loadMonthScrollRange(start:visible,end:model.calendar.date(byAdding:.day,value:56,to:visible)!)
     }
     private func scrolled(to date: Date?) {
         guard let date, let index = weeks.firstIndex(of:date) else { return }
+        loadEvents()
         // The middle of the top week determines the toolbar's month.
         let middle = model.calendar.date(byAdding:.day,value:3,to:date)!
         if !model.calendar.isDate(middle,equalTo:model.anchor,toGranularity:.month) { model.anchor = middle }
@@ -110,10 +111,24 @@ struct CalendarMonthOverview: View {
             loadEvents()
         }
     }
+    private var indexedWeeks: [Date:[CalendarEntry]] {
+        var result:[Date:[CalendarEntry]] = [:]
+        let calendar = model.calendar
+        for event in model.shown {
+            var week = calendar.dateInterval(of:.weekOfYear,for:event.start)!.start
+            let last = calendar.dateInterval(of:.weekOfYear,for:event.end.addingTimeInterval(-0.001))!.start
+            while week <= last {
+                result[week,default:[]].append(event)
+                week = calendar.date(byAdding:.day,value:7,to:week)!
+            }
+        }
+        return result
+    }
     private var rowHeight: CGFloat {
         switch model.viewMode { case .monthDetailed: return 252*textSize.scale; default: return 125*textSize.scale }
     }
     var body: some View {
+        let weekEntries = indexedWeeks
         VStack(spacing:0) {
             HStack(spacing:0) {
                 ForEach(0..<7,id:\.self) { offset in
@@ -124,7 +139,7 @@ struct CalendarMonthOverview: View {
             ScrollView {
                 LazyVStack(spacing:0) {
                     ForEach(weeks,id:\.self) { start in
-                        MonthWeekRow(model:model,start:start,baseHeight:rowHeight).id(start)
+                        MonthWeekRow(model:model,start:start,baseHeight:rowHeight,events:weekEntries[start] ?? []).id(start)
                     }
                 }.scrollTargetLayout()
             }.scrollPosition(id:$scrollWeek,anchor:.top)
@@ -141,7 +156,8 @@ private struct MonthWeekRow: View {
     @ObservedObject var model: CalendarModel
     let start: Date
     let baseHeight: CGFloat
-    private var spans: [AllDaySpan] { CalendarViewDates.monthSpans(model.shown,week:start,calendar:model.calendar) }
+    let events: [CalendarEntry]
+    private var spans: [AllDaySpan] { CalendarViewDates.monthSpans(events,week:start,calendar:model.calendar) }
     var body: some View {
         let ribbons = spans
         let laneHeight = AppTextSize.points(21)
@@ -149,14 +165,14 @@ private struct MonthWeekRow: View {
         HStack(spacing:0) {
             ForEach(0..<7,id:\.self) { offset in
                 let date = model.calendar.date(byAdding:.day,value:offset,to:start)!
-                MonthDayCell(model:model,date:date,events:CalendarViewDates.events(model.shown,on:date,calendar:model.calendar),ribbonHeight:ribbonHeight)
+                MonthDayCell(model:model,date:date,events:CalendarViewDates.events(events,on:date,calendar:model.calendar),ribbonHeight:ribbonHeight)
                     .frame(maxWidth:.infinity).frame(height:baseHeight+ribbonHeight)
             }
         }
         .overlay(alignment:.topLeading) {
             GeometryReader { geometry in
                 ForEach(ribbons,id:\.id) { span in
-                    if let event = model.shown.first(where:{ $0.id == span.id }) {
+                    if let event = events.first(where:{ $0.id == span.id }) {
                         let end = model.calendar.date(byAdding:.day,value:7,to:start)!
                         HStack(spacing:3) {
                             if event.start < start { Image(systemName:"chevron.left").appFont(size:8).foregroundStyle(.secondary) }

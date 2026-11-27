@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import QuartzCore
 import CoreText
+import Combine
 
 struct TimedInterval {
     var id: String
@@ -370,6 +371,7 @@ struct WeekCanvas: NSViewRepresentable {
 }
 
 @MainActor final class CalendarCanvas: NSView, NSDraggingSource {
+    private var notionTitleSubscription: AnyCancellable?
     let model: CalendarModel
     private var translucentWholeCards = false
     private var renderedStart: Date
@@ -395,9 +397,34 @@ struct WeekCanvas: NSViewRepresentable {
     var stickyBottom: CGFloat { stickyTop+top }
     private var targetTop: CGFloat = 48
     private var allDayAnimation: Timer?
+    // Seven-point day/UV band, a small gap, then existing weather icons.
+    private static let weatherColumnWidth: CGFloat = 36
     private var weatherReveal: CGFloat = 0
     private var weatherRevealTarget: CGFloat = 0
     private var weatherAnimation: Timer?
+    private var availabilityReveal: CGFloat = 0
+    private var availabilityRevealTarget: CGFloat = 0
+    private var availabilityAnimation: Timer?
+    private func synchronizeAvailabilityVisibility() {
+        let target: CGFloat = model.availabilityExpanded ? 1 : 0
+        guard target != availabilityRevealTarget else { return }
+        availabilityRevealTarget = target
+        availabilityAnimation?.invalidate(); availabilityAnimation = nil
+        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            availabilityReveal = target; needsDisplay = true; return
+        }
+        let from = availabilityReveal, began = CACurrentMediaTime()
+        let timer = Timer(timeInterval:1.0/60,repeats:true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else { timer.invalidate(); return }
+                let t = min(1,(CACurrentMediaTime()-began)/0.32)
+                self.availabilityReveal = from+(target-from)*CGFloat(t*t*(3-2*t))
+                self.needsDisplay = true
+                if t >= 1 { timer.invalidate(); self.availabilityAnimation = nil }
+            }
+        }
+        availabilityAnimation = timer; RunLoop.main.add(timer,forMode:.common)
+    }
     private func weatherHours(on day: Date) -> [WeatherHour] {
         let start = model.calendar.startOfDay(for:day)
         let end = model.calendar.date(byAdding:.day,value:1,to:start)!
@@ -430,7 +457,9 @@ struct WeekCanvas: NSViewRepresentable {
     var hits: [(NSRect, CalendarEntry)] = []
     private var resizeZones: [(rect: NSRect, entry: CalendarEntry, startEdge: Bool)] = []
     private var resizing: (entry: CalendarEntry, startEdge: Bool)?
+    private var commandClickToggleID: String?
     private var resizeMinutes = 0
+    private var sharedResizeLater: CalendarEntry?
     var down: NSPoint?
     var draggingID: String?
     var delta = 0
@@ -447,6 +476,7 @@ struct WeekCanvas: NSViewRepresentable {
     private var allDayOpenedByHover = false
     private var allDayHoverWork: DispatchWorkItem?
     private var allDayHoverToken = UUID()
+    private var declinedHoverRegions: [(rect: NSRect, text: String, weather: WeatherHour?)] = []
     private var hoverRegions: [(rect: NSRect, text: String, weather: WeatherHour?)] = []
     private var hoverTooltip: (text: String, location: NSPoint, weather: WeatherHour?)?
     private var hoverCandidate: String?
@@ -462,6 +492,13 @@ struct WeekCanvas: NSViewRepresentable {
         renderedEntries = model.shown
         super.init(frame:.zero)
         registerForDraggedTypes([BankDrag.pasteboardType,NewTaskDrag.pasteboardType])
+        notionTitleSubscription = NotionCardTitles.shared.$revision.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.needsDisplay = true
+                self.prefetchNotionTitles()
+            }
+        }
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -515,7 +552,7 @@ struct WeekCanvas: NSViewRepresentable {
     }
     private func updateFastTooltip(_ event: NSEvent) {
         let point = convert(event.locationInWindow,from:nil)
-        let region = hoverRegions.reversed().first { region in
+        let region = declinedHoverRegions.reversed().first { $0.rect.contains(point) } ?? hoverRegions.reversed().first { region in
             point.y >= stickyBottom && region.rect.contains(point) && (region.weather == nil || !hits.contains(where:{ $0.0.contains(point) }))
         }
         guard region?.text != hoverCandidate else { return }
@@ -566,10 +603,17 @@ struct WeekCanvas: NSViewRepresentable {
         allDayAnimation = timer
         RunLoop.main.add(timer,forMode:.common)
     }
+    private func prefetchNotionTitles() {
+        guard model.live else { return }
+        let links = model.shown.compactMap { NotionPageLink.linkedPage(url:$0.url,location:$0.location) }
+        NotionCardTitles.shared.prefetch(links,includeBody:true)
+    }
     func synchronize() {
+        prefetchNotionTitles()
         if allDayOpenedByHover && !model.allDayExpanded { allDayOpenedByHover = false; cancelAllDayHover() }
         if allDayOpenedByHover && !hoveringAllDayTray && allDayHoverWork == nil && model.draft == nil { scheduleAllDayHover() }
         synchronizeWeatherVisibility()
+        synchronizeAvailabilityVisibility()
         if model.trackingHorizontalScroll || !trackingViews.isEmpty { return }
         if targetTop != model.allDayHeight { animateAllDayHeight(to:model.allDayHeight) }
         let days = model.calendar.dateComponents([.day],from:renderedStart,to:model.weekStart).day ?? 0
@@ -779,7 +823,7 @@ struct WeekCanvas: NSViewRepresentable {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.cgContext.setAlpha(weatherReveal)
         defer { NSGraphicsContext.restoreGraphicsState() }
-        let railSlide = 26*(1-weatherReveal)
+        let railSlide = Self.weatherColumnWidth*(1-weatherReveal)
         for index in 0..<model.visibleDayCount {
             let hours = weatherHours(on:day(index))
             let x = gutter+CGFloat(index)*dayWidth
@@ -812,6 +856,9 @@ struct WeekCanvas: NSViewRepresentable {
                     NSColor.systemTeal.withAlphaComponent(min(0.65,wind/45)).setFill()
                     NSRect(x:x+dayWidth-4+railSlide,y:y,width:3,height:CalendarMath.hourHeight).fill()
                 }
+                let tone = WeatherTopBand.tone(isDay:hour.isDay,uv:hour.uvIndex,showUV:model.weather.showUV)
+                NSColor(WeatherTopBand.color(tone)).withAlphaComponent(hour.isDay ? 0.85 : 1).setFill()
+                NSRect(x:x+dayWidth-Self.weatherColumnWidth+railSlide,y:y,width:7,height:CalendarMath.hourHeight+0.5).fill()
                 if model.calendar.component(.hour,from:hour.date) % 3 == 0 {
                     if model.weather.showSky || (model.weather.showRain && (hour.precipitation ?? 0) > 0), let symbol = NSImage(systemSymbolName:hour.symbol,accessibilityDescription:hour.condition) {
                         let symbolColor: NSColor = hour.symbol.hasPrefix("sun.") ? .systemOrange : .secondaryLabelColor
@@ -834,7 +881,7 @@ struct WeekCanvas: NSViewRepresentable {
     }
     private func updateDaylightTooltips() {
         let location = model.daylight.coordinate.map { "\($0.latitude),\($0.longitude)" } ?? "none"
-        let key = "\(renderedStart)-\(top)-\(bounds.width)-\(model.primaryTimeZoneID)-\(model.clockZones.map(\.identifier))-\(model.weather.enabled)-\(model.weather.revision)-\(model.daylight.enabled)-\(model.daylight.twilightMode.rawValue)-\(location)-\(model.calendar.startOfDay(for:Date()))-\(model.clockZones.map { model.daylight.hasRibbonLocation($0) })"
+        let key = "\(renderedStart)-\(top)-\(bounds.width)-\(model.primaryTimeZoneID)-\(model.clockZones.map(\.identifier))-\(model.weather.enabled)-\(model.weather.showUV)-\(model.weather.revision)-\(model.daylight.enabled)-\(model.daylight.twilightMode.rawValue)-\(location)-\(model.calendar.startOfDay(for:Date()))-\(model.clockZones.map { model.daylight.hasRibbonLocation($0) })"
         guard daylightTooltipKey != key else { return }
         daylightTooltipKey = key; hoverRegions = []; hideFastTooltip()
         func register(day: Date, zone: TimeZone?, x: CGFloat, width: CGFloat, labelZone: TimeZone, place: String) {
@@ -859,6 +906,17 @@ struct WeekCanvas: NSViewRepresentable {
             }
         }
         for (index,zone) in model.clockZones.enumerated() { register(day:Date(),zone:zone,x:CGFloat(index)*CalendarModel.timeColumnWidth,width:CalendarModel.timeColumnWidth,labelZone:zone,place:CalendarModel.zoneLabel(zone)+" · today") }
+        if model.weather.enabled {
+            for index in 0..<model.visibleDayCount {
+                let railX = gutter+CGFloat(index+1)*dayWidth-Self.weatherColumnWidth
+                for hour in weatherHours(on:day(index)) {
+                    let y = top+CGFloat(model.minuteOfDay(hour.date)/60)*CalendarMath.hourHeight
+                    let label = model.dateLabel(hour.date,template:"EEE h a").lowercased()
+                    let uv = model.weather.showUV ? hour.uvIndex.map { String(format:" · UV %.1f",$0) } ?? " · UV unavailable" : ""
+                    hoverRegions.append((NSRect(x:railX,y:y,width:7,height:CalendarMath.hourHeight),label+" · "+(hour.isDay ? "Daylight" : "Night")+uv,nil))
+                }
+            }
+        }
 
     }
     private func drawWeatherDetails(_ hour: WeatherHour, at point: NSPoint) {
@@ -904,7 +962,7 @@ struct WeekCanvas: NSViewRepresentable {
     private func drawFastTooltip() {
         guard let tooltip = hoverTooltip, !model.trackingHorizontalScroll, model.draft == nil, down == nil else { return }
         let point = convert(tooltip.location,from:nil)
-        guard visibleRect.contains(point), hoverRegions.contains(where:{ $0.text == tooltip.text && $0.rect.contains(point) }) else { return }
+        guard visibleRect.contains(point), (hoverRegions+declinedHoverRegions).contains(where:{ $0.text == tooltip.text && $0.rect.contains(point) }) else { return }
         if let weather = tooltip.weather { drawWeatherDetails(weather,at:point); return }
         let lines = tooltip.text.components(separatedBy:"\n")
         let scale = AppTextSize.shared.scale
@@ -1001,19 +1059,26 @@ struct WeekCanvas: NSViewRepresentable {
             let size: CGFloat = 10
             icon.draw(in:NSRect(x:CGFloat(index)*CalendarModel.timeColumnWidth+2,y:top+CGFloat(minute/60)*CalendarMath.hourHeight-size/2,width:size,height:size))
         }
-        hits = []; resizeZones = []
+        hits = []; resizeZones = []; declinedHoverRegions = []
         var displayed = renderedEntries
         if let preview = model.creationPreview { displayed.append(preview) }
         if let resizing {
-            let preview = model.resizeChange(resizing.entry,startEdge:resizing.startEdge,minutes:resizeMinutes)
+            let changes = sharedResizeLater.map { CalendarMath.sharedBoundaryChanges(earlier:resizing.entry,later:$0,minutes:resizeMinutes) }
+                ?? [model.resizeChange(resizing.entry,startEdge:resizing.startEdge,minutes:resizeMinutes)]
             displayed = displayed.map { item in
-                guard item.id == resizing.entry.id else { return item }
+                guard let preview = changes.first(where:{ $0.entry.id == item.id }) else { return item }
                 var changed = item; changed.start = preview.start; changed.end = preview.end; return changed
             }
         }
         if didDrag {
             displayed = displayed.map { item in
                 var copy = item
+                if let target = allDayMoveTarget, target.item.id == item.id {
+                    copy.start = target.start; copy.allDay = !target.timed
+                    let days = max(1,model.calendar.dateComponents([.day],from:item.start,to:item.end).day ?? 1)
+                    copy.end = target.timed ? target.start.addingTimeInterval(3600) : model.calendar.date(byAdding:.day,value:days,to:target.start)!
+                    return copy
+                }
                 if model.selected.contains(item.id) { copy.start = copy.start.addingTimeInterval(Double(delta)*60); copy.end = copy.end.addingTimeInterval(Double(delta)*60) }
                 return copy
             }
@@ -1021,25 +1086,37 @@ struct WeekCanvas: NSViewRepresentable {
         for d in 0..<model.visibleDayCount {
             let start = day(d), end = day(d+1)
             let items = displayed.filter { !$0.allDay && $0.start < end && $0.end > start }
-            let placements = OverlapLayout.columns(items.map { TimedInterval(id:$0.id,start:max(start,$0.start),end:min(end,$0.end)) })
+            let availabilityIDs = Set(model.sources.filter(\.isMeetingAvailability).map(\.id))
+            let placements = OverlapLayout.columns(items.filter { !availabilityIDs.contains($0.calendarID) }.map { TimedInterval(id:$0.id,start:max(start,$0.start),end:min(end,$0.end)) })
             var cards: [(CalendarEntry,NSRect)] = []
+            var availabilityOverlays: [(CalendarEntry,NSRect)] = []
             for item in items.sorted(by: { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }) {
-                guard let placement = placements[item.id] else { continue }
+                let availability = availabilityIDs.contains(item.calendarID)
+                guard let placement = availability ? EventColumn(column:0,count:1) : placements[item.id] else { continue }
                 let begin = max(start,item.start), finish = min(end,item.end)
                 let y = top + CGFloat(model.minuteOfDay(begin)/60) * CalendarMath.hourHeight
                 let height = max(1,CGFloat((finish == end ? 1440 : model.minuteOfDay(finish))-model.minuteOfDay(begin))/60 * CalendarMath.hourHeight - 1)
                 let weatherGapInset = 2*weatherReveal
-                let availableWidth = dayWidth-(!weatherHours(on:start).isEmpty ? 26*weatherReveal : 0)
+                let availableWidth = dayWidth-(!weatherHours(on:start).isEmpty ? Self.weatherColumnWidth*weatherReveal : 0)
                 let inset = min(CGFloat(placement.depth)*7,(availableWidth-6)/CGFloat(placement.count)*0.16)
                 let gap: CGFloat = 2
                 let width = max(1,(availableWidth-6-weatherGapInset-inset-gap*CGFloat(placement.count-1))/CGFloat(placement.count))
-                let rect = NSRect(x:gutter+CGFloat(d)*dayWidth+3+weatherGapInset+inset+CGFloat(placement.column)*(width+gap),y:y+0.5,width:width,height:height)
+                var rect = NSRect(x:gutter+CGFloat(d)*dayWidth+3+weatherGapInset+inset+CGFloat(placement.column)*(width+gap),y:y+0.5,width:width,height:height)
+                if availability {
+                    let revealWidth = min(rect.width,8+(rect.width-8)*availabilityReveal)
+                    rect.origin.x = rect.maxX-revealWidth; rect.size.width = revealWidth
+                }
                 if item.writable && !item.id.hasPrefix("draft-") {
                     let edgeHeight = min(5,rect.height/3)
                     if item.start >= start { resizeZones.append((NSRect(x:rect.minX,y:rect.minY,width:rect.width,height:edgeHeight),item,true)) }
                     if item.end <= end { resizeZones.append((NSRect(x:rect.minX,y:rect.maxY-edgeHeight,width:rect.width,height:edgeHeight),item,false)) }
                 }
-                cards.append((item,rect))
+                if availability {
+                    // Availability is a backdrop, not a competing appointment.
+                    // Draw and register it first so real events win hit testing.
+                    drawEvent(item,rect:rect)
+                    availabilityOverlays.append((item,rect))
+                } else { cards.append((item,rect)) }
             }
             let overlapping = cards.indices.filter { index in
                 cards.indices.contains { $0 != index && cards[index].1.intersects(cards[$0].1) }
@@ -1075,6 +1152,16 @@ struct WeekCanvas: NSViewRepresentable {
                 for edge in resizeZones where edge.entry.id == card.0.id {
                     NSBezierPath(roundedRect:NSRect(x:edge.rect.midX-min(8,edge.rect.width/4),y:edge.startEdge ? edge.rect.minY+1 : edge.rect.maxY-2,width:min(16,edge.rect.width/2),height:1.5),xRadius:0.75,yRadius:0.75).fill()
                 }
+            }
+            // Visual-only overlay: preserve the normal events' hit-test priority.
+            for (item,rect) in availabilityOverlays {
+                // The visible rail belongs to the availability event, even over another card.
+                // Its middle moves the event; the existing top/bottom zones resize it.
+                if !item.id.hasPrefix("draft-") {
+                    hits.append((NSRect(x:rect.maxX-8,y:rect.minY,width:8,height:rect.height),item))
+                }
+                drawAvailabilityRail(in:rect,selected:model.selected.contains(item.id))
+                drawAvailabilityDots(in:rect,selected:model.selected.contains(item.id))
             }
         }
         if let drop = bankDrop {
@@ -1134,6 +1221,7 @@ struct WeekCanvas: NSViewRepresentable {
             return visible.isEmpty ? nil : (visible,item)
         }
         resizeZones = resizeZones.filter { $0.rect.minY >= stickyBottom }
+
 
         let allDayItems = displayed.filter(\.allDay)
         let spans = AllDayLayout.spans(allDayItems.map { TimedInterval(id:$0.id,start:$0.start,end:$0.end) },weekStart:renderedStart,calendar:model.calendar,dayCount:model.visibleDayCount)
@@ -1196,6 +1284,10 @@ struct WeekCanvas: NSViewRepresentable {
         }
     }
     func drawEvent(_ item: CalendarEntry, rect: NSRect, registerHit: Bool = true, backgroundOnly: Bool = false, overlapRects: [NSRect] = []) {
+        if !item.allDay, model.sources.contains(where:{ $0.id == item.calendarID && $0.isMeetingAvailability }) {
+            drawMeetingAvailability(item,rect:rect,registerHit:registerHit,backgroundOnly:backgroundOnly)
+            return
+        }
         let selected = model.selected.contains(item.id)
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let tint = item.color.usingColorSpace(.deviceRGB) ?? item.color
@@ -1286,38 +1378,112 @@ struct WeekCanvas: NSViewRepresentable {
         NSBezierPath(rect:rect.insetBy(dx:3,dy:compact ? 0 : min(2,rect.height*0.1))).addClip()
         let contentX = rect.minX + EventCardInsets.textLeading
         let contentWidth = max(1,rect.width-EventCardInsets.textLeading-EventCardInsets.textTrailing-(item.writable ? 0 : min(10,max(4,rect.height-2))+5))
+        let verticalResponses = !item.guestResponses.groups.isEmpty && rect.height >= GuestResponseIndicator.size(item.guestResponses,vertical:true).height+4 && contentWidth >= AppTextSize.points(80)
+        let responseSize = GuestResponseIndicator.size(item.guestResponses,vertical:verticalResponses)
+        let availableResponseWidth = min(responseSize.width,max(0,contentWidth-AppTextSize.points(35)))
+        let responseWidth = availableResponseWidth >= AppTextSize.points(22) ? availableResponseWidth : 0
+        let titleWidth = max(1,contentWidth-(responseWidth > 0 ? responseWidth+5 : 0))
         let title = item.displayTitle
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = rect.height < 28 ? .byTruncatingTail : .byWordWrapping
         let fontSize: CGFloat = compact ? min(AppTextSize.points(item.allDay ? 9 : 10),max(1,(rect.height-0.5)/1.18)) : AppTextSize.points(10)
         let attributes: [NSAttributedString.Key: Any] = [.font:NSFont.systemFont(ofSize:fontSize,weight:.semibold), .foregroundColor:ink, .paragraphStyle:paragraph]
-        let measured = (title as NSString).boundingRect(with:NSSize(width:contentWidth,height:1000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:attributes).height
+        let measured = (title as NSString).boundingRect(with:NSSize(width:titleWidth,height:1000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:attributes).height
         let lineHeight: CGFloat = compact ? min(rect.height,fontSize*1.18) : ceil(fontSize*1.25)
+        let titleLineCenter = compact ? rect.midY : rect.minY+4+lineHeight/2
+        let responseHeight = min(responseSize.height,rect.height)
+        let firstResponseCenter = verticalResponses ? AppTextSize.points(2)+AppTextSize.points(15)/2 : responseHeight/2
+        let responseY = titleLineCenter-firstResponseCenter
+        let responseTopInset = max(compact ? 0 : min(2,rect.height*0.1),responseY-rect.minY)
+        let readOnlySpace = item.writable ? 0 : min(10,max(4,rect.height-2))+5
+        let responseRect = NSRect(x:rect.maxX-responseTopInset-readOnlySpace-responseWidth,y:responseY,width:responseWidth,height:responseHeight)
         let titleRoom = rect.height >= 46 ? lineHeight * 2 : lineHeight
         let titleHeight = min(titleRoom, max(lineHeight,ceil(measured)))
         let timeY = rect.minY+4+titleHeight+2
         let canShowTime = !item.allDay && timeY+12 <= rect.maxY-3
-        let titleFrame = NSRect(x:contentX,y:compact ? rect.minY : rect.minY+4,width:contentWidth,height:compact ? rect.height : titleHeight)
+        let titleFrame = NSRect(x:contentX,y:compact ? rect.minY : rect.minY+4,width:titleWidth,height:compact ? rect.height : titleHeight)
         let inline = !canShowTime && drawInlineEventLabel(item,in:titleFrame,font:NSFont.systemFont(ofSize:fontSize,weight:.semibold),color:ink)
         if !inline && compact {
-            drawCenteredTitle(title,rect:NSRect(x:contentX,y:rect.minY,width:contentWidth,height:rect.height),font:NSFont.systemFont(ofSize:fontSize,weight:.semibold),color:ink)
+            drawCenteredTitle(title,rect:NSRect(x:contentX,y:rect.minY,width:titleWidth,height:rect.height),font:NSFont.systemFont(ofSize:fontSize,weight:.semibold),color:ink)
         } else if !inline {
-            (title as NSString).draw(with:NSRect(x:contentX,y:rect.minY+4,width:contentWidth,height:titleHeight),options:[.usesLineFragmentOrigin,.usesFontLeading,.truncatesLastVisibleLine],attributes:attributes)
+            (title as NSString).draw(with:NSRect(x:contentX,y:rect.minY+4,width:titleWidth,height:titleHeight),options:[.usesLineFragmentOrigin,.usesFontLeading,.truncatesLastVisibleLine],attributes:attributes)
         }
         if canShowTime {
             drawEventClock(at:NSPoint(x:contentX,y:timeY),color:ink)
-            drawEventTime(item,rect:NSRect(x:contentX+12,y:timeY,width:max(1,contentWidth-12),height:13),color:ink)
+            drawEventTime(item,rect:NSRect(x:contentX+12,y:timeY,width:max(1,titleWidth-12),height:13),color:ink)
         }
         if !item.allDay {
             let notesY = timeY+16
-            drawEventDetails(item,in:NSRect(x:contentX,y:notesY,width:contentWidth,height:max(0,rect.maxY-4-notesY)))
+            drawEventDetails(item,in:NSRect(x:contentX,y:notesY,width:verticalResponses ? titleWidth : contentWidth,height:max(0,rect.maxY-4-notesY)))
         }
         NSGraphicsContext.restoreGraphicsState()
+        if !item.guestResponses.groups.isEmpty {
+            // The RSVP badge uses equal visible top/right insets, independently
+            // of the wider text clipping inset. Keep its icon aligned to the title.
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            NSBezierPath(rect:rect.insetBy(dx:0,dy:compact ? 0 : min(2,rect.height*0.1))).addClip()
+            let tips = GuestResponseIndicator.draw(item.guestResponses,in:responseRect,vertical:verticalResponses,ink:ink)
+            if registerHit { declinedHoverRegions += tips.map { ($0.0,$0.1,nil) } }
+            NSGraphicsContext.restoreGraphicsState()
+        }
         if !item.writable { drawReadOnlyIndicator(in:rect,color:item.color) }
+        if registerHit && !item.id.hasPrefix("draft-") { hits.append((rect,item)) }
+    }
+    private func drawAvailabilityRail(in rect:NSRect,selected:Bool) {
+        let rail = NSRect(x:rect.maxX-3,y:rect.minY,width:3,height:rect.height)
+        NSColor.secondaryLabelColor.withAlphaComponent(selected ? 0.95 : 0.65).setFill()
+        NSBezierPath(roundedRect:rail,xRadius:1.5,yRadius:1.5).fill()
+    }
+    func drawAvailabilityDots(in rect:NSRect, selected:Bool) {
+        if availabilityReveal > 0 {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.cgContext.setAlpha(availabilityReveal)
+            NSBezierPath(rect:rect).addClip()
+            NSColor.labelColor.withAlphaComponent(selected ? 0.42 : 0.30).setFill()
+            let dots = NSBezierPath()
+            var y = rect.minY+4
+            while y < rect.maxY {
+                // Anchor the pattern to the stationary rail while its clipping area expands.
+                var x = rect.maxX-9
+                while x > rect.minX+2 {
+                    dots.appendOval(in:NSRect(x:x,y:y,width:1.8,height:1.8)); x -= 7
+                }
+                y += 7
+            }
+            dots.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+    private func drawMeetingAvailability(_ item: CalendarEntry, rect: NSRect, registerHit: Bool, backgroundOnly: Bool) {
+        let selected = model.selected.contains(item.id)
+        let ink = NSColor.secondaryLabelColor
+        drawAvailabilityRail(in:rect,selected:selected)
+        if !backgroundOnly && availabilityReveal > 0.65 {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.cgContext.setAlpha((availabilityReveal-0.65)/0.35)
+            NSBezierPath(rect:rect.insetBy(dx:3,dy:0)).addClip()
+            let title = NSRect(x:rect.minX+12,y:rect.minY+4,width:max(1,rect.width-18),height:AppTextSize.points(14))
+            if rect.height < 30 {
+                let compactFrame = NSRect(x:title.minX,y:rect.minY,width:title.width,height:rect.height)
+                let font = NSFont.systemFont(ofSize:AppTextSize.points(10),weight:.regular)
+                if !drawInlineEventLabel(item,in:compactFrame,font:font,color:ink) {
+                    drawCenteredTitle(item.displayTitle,rect:compactFrame,font:font,color:ink)
+                }
+            } else {
+                (item.displayTitle as NSString).draw(in:title,withAttributes:[.font:NSFont.systemFont(ofSize:AppTextSize.points(10),weight:.medium),.foregroundColor:ink])
+                if rect.height >= AppTextSize.points(35) {
+                    drawEventTime(item,rect:NSRect(x:title.minX,y:title.maxY+2,width:title.width,height:AppTextSize.points(13)),color:ink.withAlphaComponent(0.8))
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        if !item.writable { drawReadOnlyIndicator(in:rect,color:ink) }
         if registerHit && !item.id.hasPrefix("draft-") { hits.append((rect,item)) }
     }
     private static let eventClockImage = NSImage(systemSymbolName:"clock",accessibilityDescription:"Time")?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:10,weight:.regular))
+    private static let eventLinkImage = NSImage(systemSymbolName:"link",accessibilityDescription:"Web link")
     private static let eventMapImage = NSImage(systemSymbolName:"map",accessibilityDescription:"Location")?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:10,weight:.regular))
     private func drawEventClock(at point: NSPoint, color: NSColor) {
@@ -1325,21 +1491,74 @@ struct WeekCanvas: NSViewRepresentable {
         let tinted = image.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors:[color.withAlphaComponent(0.8)])) ?? image
         tinted.draw(in:NSRect(x:point.x,y:point.y+1,width:10,height:10))
     }
-    private func drawEventTime(_ item: CalendarEntry, rect: NSRect, color: NSColor) {
+    private static let originalZoneBadges = NSCache<NSString,NSImage>()
+    private func eventTimeText(_ item:CalendarEntry,color:NSColor,durationFirst:Bool = false,condensed:Bool = false) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize:AppTextSize.points(9))
         let label = EventTimeLabel.string(start:item.start,end:item.end,calendar:model.calendar)
+        guard let original = EventTimeLabel.originalZoneLabel(for:item,viewTimeZone:model.calendar.timeZone) else {
+            return EventCardLabelLayout.time(label,font:font,color:color,durationFirst:durationFirst)
+        }
+        let parts = label.components(separatedBy:" · ")
+        let result = NSMutableAttributedString(string:durationFirst && parts.count > 1 ? parts[1]+" · " : "",attributes:[.font:font,.foregroundColor:color.withAlphaComponent(0.6)])
+        result.append(NSAttributedString(string:parts[0]+" ",attributes:[.font:font,.foregroundColor:color]))
+        let badgeFont = font
+        let text = NSAttributedString(string:original,attributes:[.font:badgeFont,.foregroundColor:color])
+        let pad = AppTextSize.points(4)
+        let size = NSSize(width:ceil(text.size().width)+pad*2,height:ceil(badgeFont.ascender-badgeFont.descender)+4)
+        let key = "\(original)|\(color.description)|\(badgeFont.pointSize)|\(effectiveAppearance.name.rawValue)" as NSString
+        let image: NSImage
+        if let cached = Self.originalZoneBadges.object(forKey:key) { image = cached }
+        else {
+            image = NSImage(size:size,flipped:true) { rect in
+                color.withAlphaComponent(0.3).setStroke()
+                let path = NSBezierPath(roundedRect:rect.insetBy(dx:0.5,dy:0.5),xRadius:3,yRadius:3)
+                path.lineWidth = 0.7; path.stroke()
+                if let context = NSGraphicsContext.current?.cgContext {
+                    context.saveGState()
+                    context.translateBy(x:0,y:size.height)
+                    context.scaleBy(x:1,y:-1)
+                    context.textMatrix = .identity
+                    context.textPosition = CGPoint(x:pad,y:2-badgeFont.descender)
+                    CTLineDraw(CTLineCreateWithAttributedString(text),context)
+                    context.restoreGState()
+                }
+                return true
+            }
+            Self.originalZoneBadges.countLimit = 200
+            Self.originalZoneBadges.setObject(image,forKey:key)
+        }
+        let attachment = NSTextAttachment(); attachment.image = image
+        attachment.bounds = NSRect(x:0,y:badgeFont.descender-2,width:size.width,height:size.height)
+        result.append(NSAttributedString(attachment:attachment))
+        if !durationFirst && parts.count > 1 && !condensed {
+            result.append(NSAttributedString(string:" · "+parts[1],attributes:[.font:font,.foregroundColor:color.withAlphaComponent(0.6)]))
+        }
+        return result
+    }
+    private func drawEventTime(_ item: CalendarEntry, rect: NSRect, color: NSColor) {
         let size = AppTextSize.points(9)
-        let attributed = EventCardLabelLayout.time(label,font:NSFont.systemFont(ofSize:size),color:color)
+        let attributed = eventTimeText(item,color:color)
         var frame = rect
-        frame.size.height = max(rect.height,ceil(size*1.3))
+        frame.size.height = max(rect.height,ceil(size*1.3),ceil(attributed.size().height))
         frame.origin.y -= (frame.height-rect.height)/2
         attributed.draw(in:frame)
     }
     private func drawInlineEventLabel(_ item: CalendarEntry, in frame: NSRect, font: NSFont, color: NSColor) -> Bool {
         guard !item.allDay else { return false }
-        let label = EventTimeLabel.string(start:item.start,end:item.end,calendar:model.calendar)
-        let time = EventCardLabelLayout.time(label,font:NSFont.systemFont(ofSize:AppTextSize.points(9)),color:color,durationFirst:true)
-        guard let labels = EventCardLabelLayout.inline(title:item.displayTitle,time:time,titleFont:font,color:color,in:frame),
+        let time = eventTimeText(item,color:color,durationFirst:true)
+        let condensed = CalendarDateFormatting.string(item.start,timeZone:model.calendar.timeZone,format:"h:mm").replacingOccurrences(of:":00",with:"") + "–" + CalendarDateFormatting.string(item.end,timeZone:model.calendar.timeZone,format:"h:mm").replacingOccurrences(of:":00",with:"")
+        let compactTime = EventTimeLabel.originalZoneLabel(for:item,viewTimeZone:model.calendar.timeZone) == nil ? EventCardLabelLayout.time(condensed,font:NSFont.systemFont(ofSize:AppTextSize.points(9)),color:color) : eventTimeText(item,color:color,condensed:true)
+        guard let labels = EventCardLabelLayout.inline(title:item.displayTitle,time:time,titleFont:font,color:color,in:frame)
+                ?? EventCardLabelLayout.inline(title:item.displayTitle,time:compactTime,titleFont:font,color:color,in:frame),
               let context = NSGraphicsContext.current?.cgContext else { return false }
+        if EventTimeLabel.originalZoneLabel(for:item,viewTimeZone:model.calendar.timeZone) != nil {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect:frame).addClip()
+            labels.title.draw(at:NSPoint(x:frame.minX,y:frame.midY-labels.title.size().height/2))
+            labels.time.draw(at:NSPoint(x:labels.timeFrame.minX,y:frame.midY-labels.time.size().height/2))
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
         let titleLine = CTLineCreateWithAttributedString(labels.title), timeLine = CTLineCreateWithAttributedString(labels.time)
         let glyphs = CTLineGetBoundsWithOptions(titleLine,.useGlyphPathBounds).union(CTLineGetBoundsWithOptions(timeLine,.useGlyphPathBounds))
         context.saveGState()
@@ -1357,7 +1576,9 @@ struct WeekCanvas: NSViewRepresentable {
     private func drawEventDetails(_ item: CalendarEntry, in rect: NSRect) {
         guard !item.allDay else { return }
         var remaining = rect
-        let location = item.location.split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ")
+        let linkedPage = NotionPageLink.linkedPage(url:item.url,location:item.location)
+        let isLinkedLocation = linkedPage != nil && NotionPageLink.parse(item.location)?.id == linkedPage?.id
+        let location = isLinkedLocation ? "" : item.location.split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ")
         let font = NSFont.systemFont(ofSize:AppTextSize.points(9))
         let lineHeight = ceil(font.ascender-font.descender+font.leading)
         if !location.isEmpty, rect.width >= 30, rect.height >= lineHeight {
@@ -1373,7 +1594,8 @@ struct WeekCanvas: NSViewRepresentable {
             let height = min(CGFloat(rows)*lineHeight,max(lineHeight,ceil(measured)))
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect:rect).addClip()
-            if let map = Self.eventMapImage?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors:[ink.withAlphaComponent(0.8)])) {
+            let detailIcon = LocationDirections.webURL(for:location) == nil ? Self.eventMapImage : Self.eventLinkImage
+            if let map = detailIcon?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors:[ink.withAlphaComponent(0.8)])) {
                 map.draw(in:NSRect(x:rect.minX,y:rect.minY+1,width:iconWidth,height:iconWidth))
             }
             (location as NSString).draw(with:NSRect(x:rect.minX+indent,y:rect.minY,width:textWidth,height:height),options:[.usesLineFragmentOrigin,.usesFontLeading,.truncatesLastVisibleLine],attributes:attributes)
@@ -1381,10 +1603,22 @@ struct WeekCanvas: NSViewRepresentable {
             remaining.origin.y += height+3
             remaining.size.height = max(0,rect.maxY-remaining.minY)
         }
+        if let linkedPage {
+            let height = AppTextSize.points(12)
+            if remaining.height >= height {
+                let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
+                let tint = item.color.withAlphaComponent(0.75)
+                let iconSize = AppTextSize.points(11)
+                NotionBrand.draw(in:NSRect(x:remaining.minX,y:remaining.minY,width:iconSize,height:iconSize),color:tint)
+                let title = NotionCardTitles.shared.title(for:linkedPage)
+                (title+" ↗" as NSString).draw(in:NSRect(x:remaining.minX+iconSize+4,y:remaining.minY,width:max(0,remaining.width-iconSize-4),height:height),withAttributes:[.font:NSFont.systemFont(ofSize:AppTextSize.points(9)),.foregroundColor:tint,.paragraphStyle:paragraph])
+                remaining.origin.y += height+3; remaining.size.height = max(0,rect.maxY-remaining.minY)
+            }
+        }
         drawNotes(item,in:remaining)
     }
     private func drawNotes(_ item: CalendarEntry, in rect: NSRect) {
-        let notes = CalendarNotePreview.plainText(item.notes)
+        let notes = NotionCardTitles.shared.notes(local:item.notes,link:NotionPageLink.linkedPage(url:item.url,location:item.location))
         let font = NSFont.systemFont(ofSize:AppTextSize.points(9))
         let lineHeight = ceil(font.ascender-font.descender+font.leading)
         guard !item.allDay, !notes.isEmpty, rect.width >= 30, rect.height >= lineHeight else { return }
@@ -1491,7 +1725,7 @@ struct WeekCanvas: NSViewRepresentable {
         let point = convert(sender.draggingLocation,from:nil)
         guard point.x >= gutter, point.x < bounds.width, point.y >= stickyBottom, point.y < top+24*CalendarMath.hourHeight else { return nil }
         let index = min(model.visibleDayCount-1,Int((point.x-gutter)/dayWidth))
-        let minute = max(0,min(1410,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift))))
+        let minute = max(0,min(1410,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command))))
         return model.dateAtMinute(minute,on:day(index))
     }
     private func bankDropInfo(_ sender: NSDraggingInfo) -> (UUID,Date)? {
@@ -1500,7 +1734,7 @@ struct WeekCanvas: NSViewRepresentable {
         let point = convert(sender.draggingLocation,from:nil)
         guard point.x >= gutter, point.x < bounds.width, point.y >= stickyBottom, point.y < top+24*CalendarMath.hourHeight else { return nil }
         let index = min(model.visibleDayCount-1,max(0,Int((point.x-gutter)/dayWidth)))
-        let minutes = max(0,min(1439,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift))))
+        let minutes = max(0,min(1439,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command))))
         return (id,model.dateAtMinute(minutes,on:day(index)))
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { updateBankDrag(sender) }
@@ -1531,6 +1765,25 @@ struct WeekCanvas: NSViewRepresentable {
     override func scrollWheel(with event: NSEvent) {
         enclosingScrollView?.scrollWheel(with:event)
     }
+    private func sharedBoundary(at point: NSPoint) -> (CalendarEntry,CalendarEntry)? {
+        // Include the narrow visual gap between cards. Only pair events whose
+        // horizontal footprints both cover the pointer; never guess among overlaps.
+        let nearby = resizeZones.filter { !$0.entry.allDay && $0.rect.insetBy(dx:0,dy:-3).contains(point) }
+        var pairs: [(CalendarEntry,CalendarEntry)] = []
+        for edge in nearby {
+            let boundary = edge.startEdge ? edge.entry.start : edge.entry.end
+            let partners = hits.filter { rect,item in
+                item.id != edge.entry.id && !item.allDay && point.x >= rect.minX && point.x <= rect.maxX &&
+                abs((edge.startEdge ? item.end : item.start).timeIntervalSince(boundary)) < 0.5 &&
+                abs((edge.startEdge ? rect.maxY : rect.minY)-point.y) <= 9
+            }
+            for (_,other) in partners {
+                let pair = edge.startEdge ? (other,edge.entry) : (edge.entry,other)
+                if !pairs.contains(where:{ $0.0.id == pair.0.id && $0.1.id == pair.1.id }) { pairs.append(pair) }
+            }
+        }
+        return pairs.count == 1 ? pairs[0] : nil
+    }
     override func mouseDown(with event: NSEvent) {
         hideFastTooltip()
         model.bankHasFocus = false; model.selectedBankTasks = []
@@ -1543,10 +1796,20 @@ struct WeekCanvas: NSViewRepresentable {
             model.allDayExpanded.toggle(); synchronize(); needsDisplay = true
             down = nil; return
         }
-        down = point; delta = 0; didDrag = false; draggingID = nil; creatingDay = nil; creation = nil; resizing = nil; resizeMinutes = 0
+        down = point; delta = 0; didDrag = false; draggingID = nil; creatingDay = nil; creation = nil; resizing = nil; resizeMinutes = 0; sharedResizeLater = nil; commandClickToggleID = nil
+        if event.modifierFlags.contains([.command,.shift]), let (earlier,later) = sharedBoundary(at:point) {
+            guard earlier.writable && later.writable else { model.message = "Both events must be editable to move their shared boundary."; down = nil; return }
+            model.selected = [earlier.id,later.id]
+            resizing = (earlier,false); sharedResizeLater = later
+            needsDisplay = true; return
+        }
         if let (_,item) = hits.reversed().first(where: { $0.0.contains(point) }) {
             if event.clickCount == 2 { model.edit(item,anchorInWindow:editorAnchor(at:item.start)); return }
-            model.select(item.id, extending:event.modifierFlags.contains(.command))
+            if event.modifierFlags.contains(.command) && model.selected.contains(item.id) {
+                // Keep a selected event available for Command-drag. A stationary
+                // Command-click still toggles it off when the mouse is released.
+                commandClickToggleID = item.id
+            } else { model.select(item.id, extending:event.modifierFlags.contains(.command)) }
             if model.selected.contains(item.id) {
                 if let edge = resizeZones.last(where:{ $0.entry.id == item.id && $0.rect.contains(point) }) {
                     resizing = (item,edge.startEdge)
@@ -1572,13 +1835,14 @@ struct WeekCanvas: NSViewRepresentable {
             }
             if event.clickCount == 2 && point.x >= gutter && point.y >= stickyBottom {
                 let d = min(model.visibleDayCount-1,max(0,Int((point.x-gutter)/dayWidth)))
-                let minutes = max(0,min(1439,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift))))
+                let minutes = max(0,min(1439,CalendarMath.snappedMinutes(point.y-top,fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command))))
                 let date = model.dateAtMinute(minutes,on:day(d))
                 model.newEvent(at:date,anchorInWindow:editorAnchor(at:date))
             }
         }
         needsDisplay = true
     }
+    private var allDayMoveTarget: (item:CalendarEntry,start:Date,timed:Bool)?
     override func mouseDragged(with event: NSEvent) {
         guard let down else { return }
         let point = convert(event.locationInWindow,from:nil)
@@ -1590,21 +1854,37 @@ struct WeekCanvas: NSViewRepresentable {
         if resizing != nil {
             guard hypot(point.x-down.x,point.y-down.y) > 3 || resizeMinutes != 0 else { return }
             if resizing?.entry.allDay == true {
-                resizeMinutes = Int(((point.x-down.x)/dayWidth).rounded())*1440
+                let direction = (point.x-down.x)/dayWidth
+                resizeMinutes = Int(direction > 0 ? floor(direction+0.8) : ceil(direction-0.8))*1440
             } else {
                 autoscroll(with:event)
-                resizeMinutes = Int(((point.x-down.x)/dayWidth).rounded())*1440 + CalendarMath.snappedMinutes(point.y-down.y,fine:event.modifierFlags.contains(.shift))
+                let days = sharedResizeLater == nil ? Int(((point.x-down.x)/dayWidth).rounded())*1440 : 0
+                resizeMinutes = days + CalendarMath.snappedMinutes(point.y-down.y,fine:event.modifierFlags.contains(.shift),command:event.modifierFlags.contains(.command))
             }
             needsDisplay = true; return
         }
         if creatingDay != nil {
             guard creation != nil || hypot(point.x-down.x,point.y-down.y) > 4 else { return }
             autoscroll(with:event)
-            creation = CalendarMath.creationRange(from:down.y-top,to:point.y-top,fine:event.modifierFlags.contains(.shift))
+            creation = CalendarMath.creationRange(from:down.y-top,to:point.y-top,fine:event.modifierFlags.contains(.shift),command:event.modifierFlags.contains(.command))
             needsDisplay = true; return
         }
         guard draggingID != nil else { return }
         guard didDrag || hypot(point.x-down.x,point.y-down.y) > 4 else { return }
+        if let item = model.selection.first, model.selection.count == 1, item.allDay, item.writable {
+            let timed = point.y >= stickyBottom
+            let column = min(model.visibleDayCount-1,max(0,Int((point.x-gutter)/dayWidth)))
+            let start:Date
+            if timed {
+                autoscroll(with:event)
+                let minute = max(0,min(1439,CalendarMath.snappedMinutes(point.y-top,fine:event.modifierFlags.contains(.shift),command:event.modifierFlags.contains(.command))))
+                start = model.dateAtMinute(minute,on:day(column))
+            } else {
+                let days = Int(((point.x-down.x)/dayWidth).rounded())
+                start = model.calendar.date(byAdding:.day,value:days,to:item.start)!
+            }
+            allDayMoveTarget = (item,start,timed); didDrag = true; needsDisplay = true; return
+        }
         guard model.selection.allSatisfy({ $0.writable && !$0.allDay }) else { draggingID = nil; return }
         // Hand off to native dragging when crossing the left edge into the bank.
         if point.x < bounds.minX {
@@ -1627,7 +1907,7 @@ struct WeekCanvas: NSViewRepresentable {
         autoscroll(with:event)
         didDrag = true
         let days = Int(((point.x-down.x)/dayWidth).rounded())
-        delta = days*1440 + CalendarMath.snappedMinutes(point.y-down.y,fine:event.modifierFlags.contains(.shift))
+        delta = days*1440 + CalendarMath.snappedMinutes(point.y-down.y,fine:event.modifierFlags.contains(.shift),command:event.modifierFlags.contains(.command))
         needsDisplay = true
     }
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -1637,6 +1917,11 @@ struct WeekCanvas: NSViewRepresentable {
         down = nil; draggingID = nil; didDrag = false; delta = 0; needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
+        if let target = allDayMoveTarget {
+            allDayMoveTarget = nil; down = nil; draggingID = nil; didDrag = false; delta = 0
+            model.moveAllDayEvent(target.item,to:target.start,timed:target.timed)
+            needsDisplay = true; return
+        }
         if let first = allDayCreationStart {
             let last = allDayCreationEnd
             allDayCreationStart = nil; allDayCreationEnd = nil; down = nil
@@ -1649,8 +1934,10 @@ struct WeekCanvas: NSViewRepresentable {
         }
         if let edge = resizing {
             let minutes = resizeMinutes
-            resizing = nil; resizeMinutes = 0; down = nil
-            model.resizeEvent(edge.entry.id,startEdge:edge.startEdge,minutes:minutes)
+            let later = sharedResizeLater
+            resizing = nil; sharedResizeLater = nil; resizeMinutes = 0; down = nil
+            if let later { model.resizeSharedBoundary(earlier:edge.entry,later:later,minutes:minutes) }
+            else { model.resizeEvent(edge.entry.id,startEdge:edge.startEdge,minutes:minutes) }
             needsDisplay = true; return
         }
         if let index = creatingDay, let range = creation {
@@ -1663,6 +1950,8 @@ struct WeekCanvas: NSViewRepresentable {
         let minutes = delta, moved = didDrag
         down = nil; draggingID = nil; didDrag = false; delta = 0
         if moved { model.move(minutes:minutes) }
+        else if let id = commandClickToggleID { model.select(id,extending:true) }
+        commandClickToggleID = nil
         needsDisplay = true
     }
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -1707,6 +1996,40 @@ struct WeekCanvas: NSViewRepresentable {
     @objc func copy(_ sender: Any?) { model.copySelectedEvents() }
     @objc func paste(_ sender: Any?) { model.pasteEvents() }
     override func keyDown(with event: NSEvent) {
+        let navigationModifiers = event.modifierFlags.intersection([.command,.option,.control,.shift])
+        if event.keyCode == 48, navigationModifiers.isEmpty || navigationModifiers == .shift,
+           model.draft == nil, !model.bankHasFocus {
+            let events = model.shown.sorted {
+                if $0.start != $1.start { return $0.start < $1.start }
+                if $0.end != $1.end { return $0.end < $1.end }
+                return $0.id < $1.id
+            }
+            let backwards = navigationModifiers == .shift
+            let indices = events.indices.filter { model.selected.contains(events[$0].id) }
+            let next: CalendarEntry?
+            if let index = backwards ? indices.first : indices.last, !events.isEmpty {
+                next = events[(index + (backwards ? -1 : 1) + events.count) % events.count]
+            } else {
+                let visibleIDs = Set(hits.filter { $0.0.intersects(visibleRect) }.map { $0.1.id })
+                let now = Date()
+                func distance(_ item:CalendarEntry) -> TimeInterval {
+                    if item.start <= now && item.end > now { return 0 }
+                    return min(abs(item.start.timeIntervalSince(now)),abs(item.end.timeIntervalSince(now)))
+                }
+                next = events.filter { visibleIDs.contains($0.id) }.min {
+                    let left = distance($0), right = distance($1)
+                    return left == right ? $0.start < $1.start : left < right
+                }
+            }
+            if let next {
+                model.select(next.id,extending:false)
+                let anchor = editorAnchor(at:next.start)
+                let local = convert(anchor,from:nil)
+                scrollToVisible(local.insetBy(dx:0,dy:-20))
+                needsDisplay = true
+                return
+            }
+        }
         if performKeyEquivalent(with:event) { return }
         if event.keyCode == 49, event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty,
            let item = model.selection.first,
@@ -1716,7 +2039,7 @@ struct WeekCanvas: NSViewRepresentable {
             down = nil; draggingID = nil; didDrag = false; delta = 0; creatingDay = nil; creation = nil
             model.deleteSelectedEvents(); needsDisplay = true; return
         }
-        if event.keyCode == 53 { allDayCreationStart = nil; allDayCreationEnd = nil; resizing = nil; resizeMinutes = 0; creatingDay = nil; creation = nil; newTaskDrop = nil; down = nil; draggingID = nil; didDrag = false; delta = 0; model.selected = []; needsDisplay = true }
+        if event.keyCode == 53 { allDayMoveTarget = nil; commandClickToggleID = nil; sharedResizeLater = nil; allDayCreationStart = nil; allDayCreationEnd = nil; resizing = nil; resizeMinutes = 0; creatingDay = nil; creation = nil; newTaskDrop = nil; down = nil; draggingID = nil; didDrag = false; delta = 0; model.selected = []; needsDisplay = true }
         else { super.keyDown(with:event) }
     }
 }

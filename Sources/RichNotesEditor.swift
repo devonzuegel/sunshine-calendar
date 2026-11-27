@@ -187,6 +187,7 @@ import SwiftUI
 
 struct RichNotesEditor: View {
     @Binding var notes: String
+    var focusOnAppear = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var actions = RichNotesActions()
@@ -215,7 +216,7 @@ struct RichNotesEditor: View {
                 .clipped().allowsHitTesting(showTools).accessibilityHidden(!showTools)
             ZStack(alignment:.topLeading) {
                 if notes.isEmpty { Text("Add notes").foregroundStyle(.tertiary).padding(.leading,5).padding(.top,4).allowsHitTesting(false) }
-                RichNotesTextView(notes:$notes,height:$height,actions:actions,enabled:enabled)
+                RichNotesTextView(notes:$notes,height:$height,actions:actions,enabled:enabled,focusOnAppear:focusOnAppear)
                     .frame(height:min(max(AppTextSize.points(40),height),min(AppTextSize.points(240),(NSScreen.main?.visibleFrame.height ?? 900)*0.28)))
             }
         }
@@ -228,10 +229,12 @@ private struct RichNotesTextView: NSViewRepresentable {
     @Binding var height: CGFloat
     let actions: RichNotesActions
     let enabled: Bool
+    let focusOnAppear: Bool
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
         let text = NotesTextView(frame:NSRect(x:0,y:0,width:300,height:40))
+        text.focusWhenAttached = focusOnAppear && enabled
         text.isRichText = true; text.importsGraphics = false; text.allowsUndo = true
         text.drawsBackground = false; text.isVerticallyResizable = true; text.isHorizontallyResizable = false
         text.textContainerInset = NSSize(width:0,height:4)
@@ -294,7 +297,17 @@ private struct RichNotesTextView: NSViewRepresentable {
     }
 }
 
-private final class NotesTextView: NSTextView {
+final class NotesTextView: NSTextView {
+    var focusWhenAttached = false
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard focusWhenAttached, window != nil else { return }
+        focusWhenAttached = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isEditable else { return }
+            self.window?.makeFirstResponder(self)
+        }
+    }
     var onFocusChange: ((Bool) -> Void)?
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
@@ -319,5 +332,24 @@ private final class NotesTextView: NSTextView {
     }
     private func RichNotesActionsFor(_ editor: NSTextView, _ trait: NSFontTraitMask) {
         let actions = RichNotesActions(); actions.editor = editor; actions.fontTrait(trait)
+    }
+}
+
+/// Optional event details are revealed locally; opening a field never edits the event.
+struct EventDetailAddButton: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+    init(_ title: String, systemImage: String, action: @escaping () -> Void) {
+        self.title = title; self.systemImage = systemImage; self.action = action
+    }
+    var body: some View {
+        Button(action:action) {
+            Label(title,systemImage:systemImage).appFont(size:11)
+                .foregroundStyle(.secondary).padding(.horizontal,10).padding(.vertical,6)
+                .background(Color.primary.opacity(0.025),in:Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09),lineWidth:0.5))
+                .contentShape(Capsule())
+        }.buttonStyle(.plain).accessibilityLabel("Show "+title.lowercased())
     }
 }

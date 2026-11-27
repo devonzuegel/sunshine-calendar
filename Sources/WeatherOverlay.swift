@@ -133,7 +133,8 @@ struct WeatherResponse: Decodable {
     @Published var showUV = true
     @Published var showRain = true
     @Published var showWind = true
-    enum GraphLayer: CaseIterable { case sky, temperature, uv, rain, wind }
+    @Published var showHumidity = true
+    enum GraphLayer: CaseIterable { case sky, temperature, uv, rain, wind, humidity }
     func selectGraphLayer(_ layer: GraphLayer, exclusively: Bool) {
         if exclusively {
             let alreadyIsolated = showSky == (layer == .sky)
@@ -141,11 +142,13 @@ struct WeatherResponse: Decodable {
                 && showUV == (layer == .uv)
                 && showRain == (layer == .rain)
                 && showWind == (layer == .wind)
+                && showHumidity == (layer == .humidity)
             showSky = alreadyIsolated || layer == .sky
             showTemperature = alreadyIsolated || layer == .temperature
             showUV = alreadyIsolated || layer == .uv
             showRain = alreadyIsolated || layer == .rain
             showWind = alreadyIsolated || layer == .wind
+            showHumidity = alreadyIsolated || layer == .humidity
         } else {
             switch layer {
             case .sky: showSky.toggle()
@@ -153,6 +156,7 @@ struct WeatherResponse: Decodable {
             case .uv: showUV.toggle()
             case .rain: showRain.toggle()
             case .wind: showWind.toggle()
+            case .humidity: showHumidity.toggle()
             }
         }
     }
@@ -289,6 +293,7 @@ struct WeatherMenu: View {
             Toggle("UV",isOn:$weather.showUV)
             Toggle("Rain & snow",isOn:$weather.showRain)
             Toggle("Wind",isOn:$weather.showWind)
+            Toggle("Humidity",isOn:$weather.showHumidity)
             Divider()
             Text(weather.status)
             Text("Celsius first · Fahrenheit alongside · mph")

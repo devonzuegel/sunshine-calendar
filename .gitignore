@@ -8,3 +8,16 @@ build/
 *.pfx
 *.mobileprovision
 records/
+
+# Local-only development, personal settings, captures and audit scratch data
+.private/
+*.ics
+*.ical
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.crash
+.envrc
+local-settings.json
+public-release/

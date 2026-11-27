@@ -1,0 +1,4 @@
+Notion logo: Simple Icons v14.0.0
+Source: https://cdn.jsdelivr.net/npm/simple-icons@14.0.0/icons/notion.svg
+Simple Icons license: CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/)
+Notion's name and logo are trademarks of their respective owner.

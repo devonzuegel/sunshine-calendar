@@ -11,6 +11,7 @@ struct BankTask: Identifiable, Codable, Equatable {
     var calendarTitle: String
     var account: String
     var notes = ""
+    var url: String?
     var position: Double?
     var categoryID: UUID?
     var createdAt = Date()
@@ -430,8 +431,8 @@ enum BankDropLayout {
 
 // Bank cards use the same time-to-height scale as the calendar.
 enum BankTaskResize {
-    static func minutes(original: Int, translation: CGFloat, top: Bool, fine: Bool) -> Int {
-        let step = Double(fine ? 1 : CalendarMath.defaultSnapMinutes)
+    static func minutes(original: Int, translation: CGFloat, top: Bool, fine: Bool, command: Bool = false) -> Int {
+        let step = Double(CalendarMath.snapStep(fine:fine,command:command))
         let delta = Double(translation/CalendarMath.hourHeight*60)*(top ? -1 : 1)
         return min(10080,max(1,Int(((Double(original)+delta)/step).rounded()*step)))
     }
@@ -457,6 +458,10 @@ enum BankTaskResize {
         guard let source = model.sources.first(where:{ $0.id == task.calendarID && $0.writable && !$0.title.hasPrefix("- ") }) else { error = "Choose an editable calendar."; return false }
         var saved = task
         saved.title = saved.title.trimmingCharacters(in:.whitespacesAndNewlines)
+        if let value = saved.url, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            guard let url = EventDraft(url:value).eventURL else { error = "Enter a valid page URL or leave the link empty."; return false }
+            saved.url = url.absoluteString
+        } else { saved.url = nil }
         saved.calendarTitle = source.title; saved.account = source.account
         if expectedRevision == nil || bank.categoryID(for:saved) != bank.categoryID(for:initial) {
             saved.position = bank.appendPosition(in:bank.categoryID(for:saved))

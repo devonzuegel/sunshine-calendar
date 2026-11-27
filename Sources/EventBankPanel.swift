@@ -268,7 +268,7 @@ struct EventBankPanel: View {
             })
     }
     private func taskRow(_ task: BankTask) -> some View {
-        BankTaskCard(task:resizePreview(task),source:model.calendar(for:task),selected:model.selectedBankTasks.contains(task.id))
+        BankTaskCard(task:resizePreview(task),source:model.calendar(for:task),selected:model.selectedBankTasks.contains(task.id),loadNotionTitle:model.live)
             .matchedGeometryEffect(id:task.id,in:taskGeometry,anchor:.topLeading)
             .onDrag { model.beginBankDrag(task.id) }
             .overlay(alignment:.top) { if reorderTarget == task.id { Capsule().fill(Color.accentColor).frame(height:3).offset(y:-4) } }
@@ -321,7 +321,7 @@ struct EventBankPanel: View {
                         model.selectBankTask(task.id,extending:false)
                     }
                     guard let original = resizingTask, original.id == task.id else { return }
-                    resizeDuration = BankTaskResize.minutes(original:original.minutes,translation:value.translation.height,top:top,fine:NSEvent.modifierFlags.contains(.shift))
+                    resizeDuration = BankTaskResize.minutes(original:original.minutes,translation:value.translation.height,top:top,fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command))
                 }
                 .onEnded { _ in
                     defer { resizingTask = nil; resizeDuration = nil }
@@ -381,7 +381,7 @@ struct BankCreationArea: View {
     var onCreate: (Int) -> Void
     @State private var span: (start: CGFloat, end: CGFloat)?
     private func minutes(_ distance: CGFloat) -> Int {
-        max(NSEvent.modifierFlags.contains(.shift) ? 1 : CalendarMath.defaultSnapMinutes,min(1440,CalendarMath.snappedMinutes(abs(distance),fine:NSEvent.modifierFlags.contains(.shift))))
+        max(CalendarMath.snapStep(fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command)),min(1440,CalendarMath.snappedMinutes(abs(distance),fine:NSEvent.modifierFlags.contains(.shift),command:NSEvent.modifierFlags.contains(.command))))
     }
     var body: some View {
         GeometryReader { geo in
@@ -538,12 +538,16 @@ struct BankTaskCard: View {
     let task: BankTask
     let source: CalendarSource?
     var selected = false
+    var loadNotionTitle = false
+    @ObservedObject private var notionTitles = NotionCardTitles.shared
     private var height: CGFloat { CGFloat(task.minutes)/60*CalendarMath.hourHeight }
     @Environment(\.colorScheme) private var scheme
     private var ink: Color {
         source.map { Color(nsColor:$0.color.blended(withFraction:scheme == .dark ? 0.35 : 0.45,of:scheme == .dark ? .white : .black) ?? $0.color) } ?? .secondary
     }
     private var color: Color { source.map { Color(nsColor:$0.color) } ?? .gray }
+    private var notesPreview: String { notionTitles.notes(local:task.notes,link:notionLink) }
+    private var notionLink: NotionPageLink? { NotionPageLink.parse(task.url ?? "") }
     var body: some View {
         VStack(alignment:.leading,spacing:height < 85 ? 3 : 7) {
             if height < 45 {
@@ -557,14 +561,24 @@ struct BankTaskCard: View {
                     .fixedSize(horizontal:false,vertical:true)
                     .layoutPriority(1)
                     .frame(maxWidth:.infinity,alignment:.leading)
-                if height > 145 && !task.notes.isEmpty { Text(CalendarNotePreview.plainText(task.notes)).appFont(size:9).foregroundStyle(ink.opacity(0.55)).frame(maxHeight:.infinity,alignment:.topLeading).clipped() }
-                Spacer(minLength:0)
+                if height >= AppTextSize.points(88), let notionLink {
+                    HStack(spacing:4) {
+                        Image(nsImage:NotionBrand.image).renderingMode(.template).resizable().scaledToFit().frame(width:AppTextSize.points(11),height:AppTextSize.points(11))
+                        Text(notionTitles.title(for:notionLink)).appFont(size:9).lineLimit(1)
+                        Image(systemName:"arrow.up.right").appFont(size:7)
+                    }.foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal:false,vertical:true)
+                }
+                if height >= AppTextSize.points(88) && !notesPreview.isEmpty {
+                    Text(notesPreview)
+                        .appFont(size:9).foregroundStyle(ink.opacity(0.55)).lineLimit(nil)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).clipped()
+                } else { Spacer(minLength:0) }
                 HStack(spacing:4) {
                     Image(systemName:"clock").appFont(size:10)
                     Text("~"+BankTask.durationLabel(task.minutes)).appFont(size:11,weight:.medium)
                     Spacer()
                     Image(systemName:"hand.draw").appFont(size:10).foregroundStyle(.tertiary)
-                }.foregroundStyle(ink)
+                }.foregroundStyle(ink).fixedSize(horizontal:false,vertical:true).layoutPriority(1)
             }
         }
         .padding(.horizontal,11).padding(.vertical,height < 45 ? 3 : 8)
@@ -573,6 +587,9 @@ struct BankTaskCard: View {
         .overlay(alignment:.leading) { RoundedRectangle(cornerRadius:1.5).fill(color).frame(width:3) }
         .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(Color.primary.opacity(0.045),lineWidth:0.5) }
         .contentShape(RoundedRectangle(cornerRadius:8))
+        .task(id:(task.url ?? "")+String(notionTitles.revision)) {
+            if loadNotionTitle, let notionLink { notionTitles.prefetch([notionLink],includeBody:true) }
+        }
         .accessibilityElement(children:.combine)
         .accessibilityLabel("\(task.title), approximately \(task.minutes) minutes, \(source?.title ?? "calendar unavailable")")
         .appHelp(source == nil ? "Edit this task to choose an available calendar." : "Drag onto the calendar to schedule \(task.minutes) minutes.")
@@ -583,7 +600,14 @@ struct BankTaskEditor: View {
     @ObservedObject private var textSize = AppTextSize.shared
     @ObservedObject var session: BankEditorSession
     var close: (Bool) -> Void
+    @StateObject private var notionCreation = NotionTaskCreationModel()
     @FocusState private var titleFocused: Bool
+    @FocusState private var linkFocused: Bool
+    @State private var notesRevealed = false
+    @State private var focusNotesOnReveal = false
+    @State private var linkRevealed = false
+    private var showNotes: Bool { notesRevealed || !session.task.notes.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    private var showLink: Bool { linkRevealed || !(session.task.url ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
     private var hairline: Color { Color.primary.opacity(0.09) }
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
@@ -592,7 +616,7 @@ struct BankTaskEditor: View {
                     .appFont(size:20,weight:.semibold).lineLimit(nil)
                     .fixedSize(horizontal:false,vertical:true).layoutPriority(1).focused($titleFocused)
                 CalendarColorPicker(sources:session.model.sources.filter { $0.writable && !$0.title.hasPrefix("- ") },selection:$session.task.calendarID,compact:true)
-                    .frame(width:AppTextSize.points(66),height:AppTextSize.points(34)).appHelp("Choose calendar")
+                    .frame(width:AppTextSize.points(56),height:AppTextSize.points(24)).appHelp("Choose calendar")
             }.padding(12)
                 .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
                 .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
@@ -625,12 +649,42 @@ struct BankTaskEditor: View {
             }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
                 .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
                 .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
-            HStack(alignment:.top,spacing:8) {
-                EventFieldIcon(name:"sticky-note")
-                RichNotesEditor(notes:$session.task.notes)
-            }.padding(10)
-                .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
-                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
+            if !showNotes || !showLink {
+                HStack(spacing:8) {
+                    if !showNotes { EventDetailAddButton("Notes",systemImage:"doc.text") { titleFocused = false; focusNotesOnReveal = true; notesRevealed = true } }
+                    if !showLink { EventDetailAddButton("Link",systemImage:"link") { titleFocused = false; linkRevealed = true; linkFocused = true } }
+                }
+            }
+            if NotionPageLink.parse(session.task.url ?? "") == nil {
+                NotionTaskCreationAction(title:session.task.title,notes:session.task.notes,onCreated:{ link in
+                    var url = session.task.url ?? "", notes = session.task.notes
+                    NotionTaskLinking.attach(link,to:&url,notes:&notes)
+                    session.task.url = url; session.task.notes = notes
+                },creation:notionCreation)
+            }
+            if showLink {
+                VStack(spacing:0) {
+                    HStack(spacing:8) {
+                        EventFieldIcon(name:"link-2")
+                        TextField("Add a link or Notion page",text:Binding(get:{ session.task.url ?? "" },set:{ session.task.url = $0.isEmpty ? nil : $0 })).focused($linkFocused)
+                    }.padding(10)
+                    if let link = NotionPageLink.parse(session.task.url ?? "") {
+                        Divider()
+                        NotionInlinePreview(link:link,embedded:true).id(link.id)
+                    } else if NotionPageLink.isNotionURL(session.task.url ?? "") {
+                        NotionLinkHint().padding(.horizontal,10).padding(.bottom,10)
+                    }
+                }.background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
+                    .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
+            }
+            if showNotes {
+                HStack(alignment:.top,spacing:8) {
+                    EventFieldIcon(name:"sticky-note")
+                    RichNotesEditor(notes:$session.task.notes,focusOnAppear:focusNotesOnReveal)
+                }.padding(10)
+                    .background(Color.primary.opacity(0.025),in:RoundedRectangle(cornerRadius:9))
+                    .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(hairline,lineWidth:0.5))
+            }
             if let error = session.error { Text(error).appFont(size:10).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
             HStack(spacing:10) {
                 Spacer()
@@ -638,8 +692,8 @@ struct BankTaskEditor: View {
                 Button("Save") { close(false) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                     .disabled(session.task.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || session.task.calendarID.isEmpty || !(1...10080).contains(session.task.minutes))
             }
-        }.padding(20).appFont(size:13).textFieldStyle(.plain)
+        }.disabled(notionCreation.creating).padding(20).appFont(size:13).textFieldStyle(.plain)
             .frame(width:AppTextSize.points(400)).fixedSize(horizontal:false,vertical:true)
-            .onAppear { titleFocused = true }
+            .onAppear { notesRevealed = showNotes; linkRevealed = showLink; titleFocused = true }
     }
 }

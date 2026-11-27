@@ -85,6 +85,7 @@ struct ToolbarControlLabel: View {
     let symbol: String
     var title: String? = nil
     var dropdown = false
+    var horizontalPadding: CGFloat = 7
     var body: some View {
         HStack(spacing:5) {
             Image(systemName:symbol).appFont(size:14,weight:.medium).symbolRenderingMode(.monochrome)
@@ -93,7 +94,7 @@ struct ToolbarControlLabel: View {
         }
         .foregroundStyle(Color.primary.opacity(0.76))
         .frame(minWidth:title == nil ? AppTextSize.points(29) : nil,minHeight:AppTextSize.points(28))
-        .padding(.horizontal,title != nil || dropdown ? AppTextSize.points(7) : 0)
+        .padding(.horizontal,title != nil || dropdown ? AppTextSize.points(horizontalPadding) : 0)
         .fixedSize(horizontal:true,vertical:false)
     }
 }

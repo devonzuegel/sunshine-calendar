@@ -6,6 +6,7 @@ struct WeatherPlace: Codable, Equatable, Identifiable {
     let name: String
     let latitude: Double
     let longitude: Double
+    var timeZoneID: String? = nil
     @MainActor static func timezone(_ id: String) -> WeatherPlace? {
         let coordinate = DaylightLocation.ribbonCoordinate(for:id) ?? TimeZoneCatalog.places.first(where:{ $0.id == id }).map { SunCoordinate(latitude:$0.latitude,longitude:$0.longitude) }
         guard let coordinate else { return nil }
@@ -41,7 +42,7 @@ struct WeatherLocationPicker: View {
                 results = places.compactMap { place in
                     guard let coordinate = place.location?.coordinate else { return nil }
                     let name = [place.locality ?? place.name,place.administrativeArea,place.country].compactMap { $0 }.reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator:", ")
-                    return WeatherPlace(id:"place:\(coordinate.latitude),\(coordinate.longitude)",name:name,latitude:coordinate.latitude,longitude:coordinate.longitude)
+                    return WeatherPlace(id:"place:\(coordinate.latitude),\(coordinate.longitude)",name:name,latitude:coordinate.latitude,longitude:coordinate.longitude,timeZoneID:place.timeZone?.identifier)
                 }
                 if results.isEmpty { error = "No matching places found." }
             } catch { self.error = "Couldn’t find that place. Try a city and country." }

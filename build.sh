@@ -17,8 +17,33 @@ build_stage=$(mktemp -d "$PWD/build/.calendar-build.XXXXXX")
 trap 'rm -rf "$build_stage"' EXIT
 app_stage="$build_stage/Sunshine Calendar.app"
 mkdir -p "$app_stage/Contents/MacOS" "$app_stage/Contents/Resources"
-CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache" swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -module-cache-path "$PWD/build/ModuleCache" Sources/*.swift -o "$app_stage/Contents/MacOS/CalendarStudio" -framework SwiftUI -framework AppKit -framework EventKit -framework CoreLocation -framework MapKit
+# The credential helper must retain the exact same code hash across UI rebuilds.
+# Keychain partitions for self-signed apps otherwise bind each new UI build hash.
+helper_fingerprint=$(cat Helpers/NotionKeychainHelper.swift | shasum -a 256 | cut -d ' ' -f 1)
+helper_identity='temporary'
+if [[ "$signing_identity" != '-' ]]; then
+    helper_identity=$(/usr/bin/security find-identity -v -p codesigning | awk -v identity="$signing_identity" 'index($0, "\"" identity "\"") {print $2; exit}')
+fi
+helper_version="runtime-v1-$helper_fingerprint-$helper_identity"
+helper_cache="$PWD/build/credential-helper/$helper_version"
+helper_name='Sunshine Notion Connection'
+mkdir -p "$helper_cache" "$app_stage/Contents/Helpers"
+if [[ ! -f "$helper_cache/$helper_name" ]] && [[ -f "$app_destination/Contents/Helpers/$helper_name" ]] && [[ -f "$app_destination/Contents/Resources/NotionHelperVersion.txt" ]] && [[ "$(cat "$app_destination/Contents/Resources/NotionHelperVersion.txt")" == "$helper_version" ]]; then
+    cp "$app_destination/Contents/Helpers/$helper_name" "$helper_cache/$helper_name"
+fi
+if [[ ! -f "$helper_cache/$helper_name" ]]; then
+    CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache" swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -module-cache-path "$PWD/build/ModuleCache" Helpers/NotionKeychainHelper.swift -o "$helper_cache/$helper_name" -framework Security
+    codesign --force --options runtime --sign "$signing_identity" --identifier com.devon.calendarstudio.notion-keychain "$helper_cache/$helper_name"
+fi
+codesign --verify --strict "$helper_cache/$helper_name"
+cp "$helper_cache/$helper_name" "$app_stage/Contents/Helpers/$helper_name"
+printf '%s' "$helper_version" > "$app_stage/Contents/Resources/NotionHelperVersion.txt"
+CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache" swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -module-cache-path "$PWD/build/ModuleCache" Sources/*.swift -o "$app_stage/Contents/MacOS/CalendarStudio" -framework MediaPlayer -framework AVFoundation -framework SwiftUI -framework AppKit -framework EventKit -framework CoreLocation -framework MapKit -framework Security
 cp Info.plist "$app_stage/Contents/Info.plist"
+cp -R Resources/FocusAudio "$app_stage/Contents/Resources/"
+cp Resources/PomodoroTomato.png "$app_stage/Contents/Resources/"
+cp Resources/NotionLogo.png Resources/NotionLogo-attribution.txt "$app_stage/Contents/Resources/"
+cp Resources/WeatherLocator.json Resources/WeatherLocatorAttribution.txt "$app_stage/Contents/Resources/"
 cp Resources/zone.tab "$app_stage/Contents/Resources/zone.tab"
 cp Resources/TimezoneLand.geojson Resources/TimezoneLand-attribution.txt Resources/EmojiCatalog.json Resources/EmojiCatalog-LICENSE.txt "$app_stage/Contents/Resources/"
 cp -R Resources/AttributionIcons "$app_stage/Contents/Resources/AttributionIcons"

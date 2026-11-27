@@ -7,10 +7,6 @@ import SwiftUI
         super.layout()
         onSizeInvalidated?()
     }
-    override func viewWillDraw() {
-        super.viewWillDraw()
-        onSizeInvalidated?()
-    }
     override func invalidateIntrinsicContentSize() {
         super.invalidateIntrinsicContentSize()
         onSizeInvalidated?()
@@ -80,7 +76,15 @@ import SwiftUI
             // This executes outside SwiftUI/AppKit's current layout pass.
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
+                let window = self.hosting.window
+                let oldTop = window?.frame.maxY
                 self.panel?.contentSize = size
+                if let window, let oldTop {
+                    var frame = window.frame
+                    frame.origin.y = oldTop-frame.height
+                    if let screen = window.screen { frame.origin.y = max(screen.visibleFrame.minY,frame.origin.y) }
+                    window.setFrame(frame,display:true)
+                }
             }
         }
     }

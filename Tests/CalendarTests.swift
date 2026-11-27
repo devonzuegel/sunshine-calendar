@@ -2,13 +2,356 @@ import Foundation
 import AppKit
 import EventKit
 import SwiftUI
+import AVFoundation
 
 @main struct CalendarTests {
     @MainActor static func main() async {
         var count = 0
         count += try! PerformanceTests.run()
+        count += try! await NotionTaskCreationTests.run()
+        count += try! await NotionPreviewTests.run()
+        count += try! await NotionEditingTests.run()
         func check(_ condition: @autoclosure () -> Bool, _ label: String) {
-            precondition(condition(), label); count += 1
+            let passed = condition()
+            if !passed { FileHandle.standardError.write(Data(("FAILED: "+label+"\n").utf8)) }
+            precondition(passed, label); count += 1
+        }
+        do {
+            let now = Date(timeIntervalSince1970:1_800_000_000)
+            var timer = FocusCountdown()
+            check(timer.menuBarVisible && timer.menuBarState == "Ready" && timer.menuBarAction == "Start Pomodoro", "An unstarted Pomodoro stays visible and ready in the menu bar")
+            timer.toggle(now:now)
+            check(timer.menuBarVisible && timer.running, "Starting Pomodoro makes the menu bar countdown visible")
+            timer.toggle(now:now)
+            check(timer.menuBarVisible && !timer.running && timer.remaining == timer.duration, "Pausing immediately at full duration keeps the menu bar indicator visible")
+            timer.reset()
+            check(timer.menuBarVisible && timer.menuBarState == "Ready", "Reset keeps the menu bar indicator visible and ready")
+            timer.toggle(now:now)
+            timer.update(now:now.addingTimeInterval(90))
+            check(timer.text == "23:30" && timer.running, "Focus timer uses elapsed wall time")
+            timer.toggle(now:now.addingTimeInterval(90))
+            timer.update(now:now.addingTimeInterval(900))
+            check(timer.text == "23:30" && !timer.running, "Paused Focus timer preserves remaining time")
+            timer.toggle(now:now.addingTimeInterval(900))
+            timer.update(now:now.addingTimeInterval(5000))
+            check(timer.text == "00:00" && !timer.running, "Focus timer finishes after sleep without going negative")
+            check(timer.menuBarVisible && timer.menuBarState == "Completed" && timer.menuBarAction == "Start Pomodoro", "A completed Pomodoro stays visible and can be restarted after sleep")
+            timer.reset(minutes:5)
+            check(timer.text == "05:00" && timer.progress == 1, "Break presets reset to the selected duration")
+            check(timer.menuBarVisible && timer.menuBarState == "Ready", "An unstarted break stays visible and ready")
+            timer.toggle(now:now)
+            check(timer.menuBarVisible, "Running break timers also appear in the menu bar")
+            timer.toggle(now:now.addingTimeInterval(30))
+            check(timer.menuBarVisible && timer.text == "04:30", "A paused break retains its remaining time in the menu bar")
+            let streamPresets = FocusSoundPreset.allCases.filter(\.isStream)
+            check(streamPresets.count == 5 && Set(streamPresets.map(\.resourceName)).count == 5, "Each new stream option has a distinct recording")
+            for preset in streamPresets {
+                let url = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("Resources/FocusAudio/" + preset.resourceName + "." + preset.resourceExtension)
+                let loop = try! FocusAudio.makeLoop(url:url)
+                check(loop.frameLength > 44100 * 15 && loop.format.channelCount == 2, "Stream asset decodes into a stereo loop: \(preset.rawValue)")
+                let samples = loop.floatChannelData![0]
+                let count = Int(loop.frameLength)
+                let peak = (0..<count).reduce(Float(0)) { max($0,abs(samples[$1])) }
+                check(peak.isFinite && peak > 0.001 && peak <= 1, "Stream loop is audible with valid levels: \(preset.rawValue)")
+                check(abs(samples[0] - samples[count-1]) < 0.15, "Stream crossfade avoids a discontinuous seam: \(preset.rawValue)")
+            }
+        }
+        do {
+            let focusModel = CalendarModel(reconnectIfAuthorized:false)
+            var requests = 0
+            let observer = NotificationCenter.default.addObserver(forName:.openFocusPanel,object:nil,queue:nil) { note in
+                if note.object as? CalendarModel === focusModel { requests += 1 }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            check(focusModel.handleViewLetter("f") && requests == 1, "F requests Focus for its calendar window")
+            check(!focusModel.handleViewLetter("f",shift:true) && requests == 1, "Shift F does not trigger Focus")
+            focusModel.newEvent()
+            check(!focusModel.handleViewLetter("f") && requests == 1, "F leaves open event editors alone")
+        }
+        check(WeatherFeel.temperature(32) == "Freezing" && WeatherFeel.temperature(78) == "Ideal warmth" && WeatherFeel.temperature(88) == "Quite hot", "Temperature descriptions reflect freezing and personal warm-weather preference")
+        check(WeatherFeel.wind(5,gust:7).contains("little ball drift") && WeatherFeel.wind(17,gust:24).contains("harder volleyball") && WeatherFeel.wind(17,gust:24).contains("gusty"), "Volleyball wind descriptions account for sustained wind and gusts")
+        check(WeatherFeel.humidity(25) == "Dry" && WeatherFeel.humidity(85) == "Very humid", "Relative humidity descriptions cover dry and humid conditions")
+        check(FocusShortcutAction.resolve(key:"f",modifiers:.command) == .toggleTimer, "Command F toggles Pomodoro")
+        check(FocusShortcutAction.resolve(key:"F",modifiers:.shift) == .toggleSound, "Shift F toggles sound")
+        check(FocusShortcutAction.resolve(key:"f",modifiers:[.command,.shift]) == nil && FocusShortcutAction.resolve(key:"f",modifiers:[]) == nil, "Other F combinations do not trigger playback")
+        do {
+            let suite = "SunshineFocusTests."+UUID().uuidString
+            let defaults = UserDefaults(suiteName:suite)!
+            defer { defaults.removePersistentDomain(forName:suite) }
+            let session = FocusSession(defaults:defaults)
+            session.startTimer()
+            let deadline = session.countdown.deadline
+            session.startTimer()
+            check(session.countdown.running && session.countdown.deadline == deadline && !session.soundPlaying, "Starting an already running Pomodoro is idempotent and leaves sound alone")
+            session.toggleTimer()
+            let pausedRemaining = session.countdown.remaining
+            check(!session.countdown.running && session.countdown.menuBarVisible, "Toggling a running Pomodoro pauses it and keeps the menu bar timer visible")
+            session.toggleTimer()
+            check(session.countdown.running && session.countdown.remaining == pausedRemaining && !session.soundPlaying, "Toggling a paused Pomodoro resumes its remaining time without starting sound")
+            check(session.cancelledPomodoros.isEmpty, "Pausing and resuming never counts as cancellation")
+            session.resetTimer()
+            check(session.cancelledPomodoros.count == 1, "Resetting unfinished focus logs one cancellation")
+            session.resetTimer()
+            check(session.cancelledPomodoros.count == 1, "Resetting an idle timer does not log another cancellation")
+            session.startTimer()
+            session.resetTimer(minutes:5)
+            check(session.cancelledPomodoros.count == 2, "Switching away from unfinished focus logs cancellation")
+            session.startTimer()
+            session.resetTimer()
+            check(session.cancelledPomodoros.count == 2, "Resetting a break is not a cancelled Pomodoro")
+            session.resetTimer(minutes:25)
+            session.startTimer()
+            session.updateCountdown(now:Date().addingTimeInterval(1600))
+            session.resetTimer()
+            check(session.completedPomodoros.count == 1 && session.cancelledPomodoros.count == 2, "Resetting a finished session preserves completion without cancellation")
+            let restored = FocusSession(defaults:defaults)
+            check(restored.cancelledPomodoros.count == 2 && restored.completedPomodoros.count == 1, "Completed and cancelled history persists across sessions")
+        }
+        do {
+            var ramp = FocusGainRamp()
+            ramp.retarget(0.8,seconds:0.22,sampleRate:1000)
+            var last: Float = 0
+            var smooth = true
+            for _ in 0..<110 { let value = ramp.next(); smooth = smooth && value >= last && value - last < 0.01; last = value }
+            check(smooth, "Resume fade changes continuously")
+            let reversal = ramp.value
+            ramp.retarget(0,seconds:0.14,sampleRate:1000)
+            check(ramp.value == reversal, "Pause reverses an unfinished fade from its current gain")
+            for _ in 0..<140 { _ = ramp.next() }
+            check(ramp.value == 0, "Pause reaches exact silence")
+            ramp.retarget(0.6,seconds:0.22,sampleRate:1000)
+            for _ in 0..<220 { _ = ramp.next() }
+            check(abs(ramp.value - 0.6) < 0.00001, "Resume reaches the requested volume")
+            let format = AVAudioFormat(standardFormatWithSampleRate:1000,channels:2)!
+            let source = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:1000)!
+            source.frameLength = 1000
+            for channel in 0..<2 { for i in 0..<1000 { source.floatChannelData![channel][i] = 1 } }
+            let output = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:256)!
+            output.frameLength = 256
+            let state = FocusAudioRenderState(buffer:source)
+            func render(_ count: Int) { state.render(count:count,buffers:UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)) }
+            state.setGain(0.8,seconds:0.22); render(100)
+            state.setGain(0,seconds:0.14); render(200)
+            let pausedPosition = state.position
+            render(200)
+            check(state.position == pausedPosition && output.floatChannelData![0][199] == 0, "Paused playback holds source position at exact silence")
+            state.setGain(0.8,seconds:0.22); render(100)
+            check(state.position == (pausedPosition + 100) % 1000 && output.floatChannelData![0][0] < 0.001, "Resume fades in at the held position")
+            let previous = output.floatChannelData![0][99]
+            state.setGain(0,seconds:0.14); render(20)
+            check(abs(output.floatChannelData![0][0] - previous) < 0.001, "Rapid reversal has no gain discontinuity")
+        }
+        check(FocusSoundPreset.mountainStream.stepping(1) == .rain && FocusSoundPreset.rain.stepping(-1) == .mountainStream, "Track arrows wrap at either end")
+        check(FocusSoundPreset.brown.stepping(1) == .scottishStream && FocusSoundPreset.scottishStream.stepping(-1) == .brown, "Track arrows skip section headings")
+        do {
+            func source(_ title: String) -> CalendarSource { CalendarSource(id:"availability",title:title,account:"Test",color:.gray,writable:true) }
+            check(source("Meeting availability [Demo]").isMeetingAvailability && source("MEETING AVAILABILITY").isMeetingAvailability, "Meeting availability styling follows the calendar name")
+            check(!source("Meetings").isMeetingAvailability && !source("Meeting availability notes").isMeetingAvailability, "Ordinary meetings and similarly named calendars retain normal styling")
+        }
+        do {
+            let availability = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            check(!availability.availabilityExpanded, "Availability starts collapsed with its rail visible")
+            check(availability.handleViewLetter("a") && availability.availabilityExpanded, "A expands availability")
+            check(availability.handleViewLetter("a") && !availability.availabilityExpanded, "A collapses availability")
+            check(!availability.handleViewLetter("a",shift:true), "Shift A does not toggle availability")
+            availability.newEvent()
+            check(!availability.handleViewLetter("a") && !availability.availabilityExpanded, "A leaves event editing alone")
+        }
+        check(LocationDirections.webURL(for:"https://docs.google.com/document/test")?.host == "docs.google.com", "Location-field web links receive a link icon")
+        check(LocationDirections.webURL(for:"www.example.com")?.scheme == "https", "Bare www links are recognized as web links")
+        check(LocationDirections.webURL(for:"1070 Bridgeview Way, San Francisco") == nil && LocationDirections.webURL(for:"javascript:alert(1)") == nil, "Addresses retain map icons and executable schemes are not web links")
+        check(EventLocationMaps.isAddress("Arsicault, 1070 Bridgeview Way, Unit B, San Francisco"), "Street addresses qualify for the inline mini map")
+        check(!EventLocationMaps.isAddress("https://www.notion.so/11111111222233334444555555555555"), "Notion links never trigger address map requests")
+        check(!EventLocationMaps.isAddress("https://zoom.us/j/123456789") && !EventLocationMaps.isAddress("Room 2@example.com"), "Meeting URLs and email addresses do not trigger map requests")
+        check(!EventLocationMaps.isAddress("   ") && !EventLocationMaps.isAddress("TBD"), "Empty and placeholder locations reserve no mini map")
+        do {
+            func person(_ id: String, _ status: InvitationStatus, organizer: Bool = false) -> EventAttendee { EventAttendee(id:id,name:id,email:nil,response:status,isOrganizer:organizer,isCurrentUser:false) }
+            let attendees = [person("yes1",.accepted),person("yes2",.accepted),person("wait1",.unanswered),person("wait2",.unanswered),person("wait3",.unanswered),person("no1",.declined),person("org",.accepted,organizer:true),person("yes1",.accepted),person("maybe",.maybe)]
+            let summary = GuestResponseSummary.from(attendees)
+            check(summary.groups.map { $0.names.count } == [2,3,1], "RSVP scorecard counts accepted, unanswered, and declined guests independently")
+            check(summary.groups.map(\.kind) == [.yes,.pending,.declined], "RSVP scorecard keeps a consistent icon order")
+            check(summary.groups.allSatisfy { !$0.names.contains("org") && !$0.names.contains("maybe") }, "Organizer and tentative responses are not mislabeled as yes or no reply")
+            let replied = GuestResponseSummary.from([person("yes",.accepted),person("no",.declined)])
+            check(replied.groups.map(\.kind) == [.yes,.declined], "Zero RSVP categories do not take up scorecard space")
+            let verticalSize = GuestResponseIndicator.size(summary,vertical:true)
+            let verticalRect = NSRect(origin:.zero,size:verticalSize)
+            let vertical = GuestResponseIndicator.layout(summary,in:verticalRect,vertical:true)
+            check(vertical.count == 3 && vertical.allSatisfy { verticalRect.contains($0.rect) }, "Vertical icon-only scorecard keeps all counts in bounds")
+            let horizontalSize = GuestResponseIndicator.size(summary,vertical:false)
+            let horizontalRect = NSRect(origin:.zero,size:horizontalSize)
+            let horizontal = GuestResponseIndicator.layout(summary,in:horizontalRect,vertical:false)
+            check(horizontal.count == 3 && horizontal.allSatisfy { horizontalRect.contains($0.rect) }, "Compact icon-only scorecard keeps all counts in bounds")
+            let narrow = GuestResponseIndicator.layout(summary,in:NSRect(x:0,y:0,width:AppTextSize.points(30),height:AppTextSize.points(20)),vertical:false)
+            check(narrow.first?.group.kind == .declined, "A very narrow card prioritizes the decline count")
+            check(summary.groups[1].tooltip.contains("No reply") && summary.groups[1].tooltip.contains("wait3"), "Icon tooltips expose the status meaning and names")
+        }
+        do {
+            func person(_ id: String, _ name: String, _ response: InvitationStatus, organizer: Bool = false, current: Bool = false) -> EventAttendee {
+                EventAttendee(id:id,name:name,email:nil,response:response,isOrganizer:organizer,isCurrentUser:current)
+            }
+            let people = [person("jordan","Jordan Parker",.declined),person("casey","Casey Parker",.declined),person("morgan","Morgan Lee",.declined),person("yes","Accepted Guest",.accepted),person("self","Me",.declined,current:true),person("org","Organizer",.declined,organizer:true),person("jordan","Jordan Parker",.declined)]
+            let declined = DeclinedGuest.from(people)
+            check(declined.count == 3 && Set(declined.map(\.id)) == ["jordan","casey","morgan"], "Only distinct declined guests appear; self, organizer, and accepted guests are excluded")
+            check(DeclinedGuest(id:"x",name:"Jordan Parker").initials == "JP" && DeclinedGuest(id:"y",name:"morgan.lee@example.com").initials == "ML", "Guest initials use names or the email's local part")
+            let full = DeclinedGuestIndicator.layout(declined,in:NSRect(x:0,y:0,width:AppTextSize.points(400),height:AppTextSize.points(20)),compact:false)
+            check(full.cells.count == 3 && full.status != nil && !full.cells.contains(where: \.overflow), "Tall events show three guest initials and a decline total")
+            let compact = DeclinedGuestIndicator.layout(declined,in:NSRect(x:0,y:0,width:AppTextSize.points(100),height:AppTextSize.points(20)),compact:true)
+            check(compact.cells.count == 3 && compact.cells.last?.text == "+1" && compact.status == nil, "Compact events show two initials and a plus-one overflow")
+            check(compact.cells.last?.tooltip.contains("declined") == true && full.cells.allSatisfy { $0.tooltip.hasSuffix(" declined") }, "Initial and overflow tooltips reveal declined guest names")
+            let narrowRect = NSRect(x:0,y:0,width:AppTextSize.points(18),height:AppTextSize.points(20))
+            let narrow = DeclinedGuestIndicator.layout(declined,in:narrowRect,compact:true)
+            check(narrow.cells.count == 1 && narrow.cells[0].text == "+3" && narrowRect.contains(narrow.cells[0].rect), "Very narrow cards use a bounded total instead of overflowing initials")
+            check(DeclinedGuestIndicator.layout([],in:narrowRect,compact:true).cells.isEmpty, "Events without declined guests reserve no indicator")
+        }
+        do {
+            let previous = UserDefaults.standard.object(forKey:"comparisonTimeZones")
+            defer { UserDefaults.standard.set(previous,forKey:"comparisonTimeZones") }
+            let zones = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            let choices = ["Europe/London","Asia/Tokyo","America/New_York"].filter { $0 != zones.primaryTimeZoneID }
+            zones.comparisonTimeZones = Array(choices.prefix(2))
+            let original = zones.comparisonTimeZones, primary = zones.primaryTimeZoneID, width = zones.timeGutterWidth
+            zones.toggleComparisonTimeZoneVisibility(original[0])
+            check(zones.comparisonTimeZones == original, "Hiding a timezone keeps its saved slot and ordering")
+            check(zones.clockZones.map(\.identifier) == [original[1],primary], "Hidden comparison columns disappear while the primary stays visible")
+            check(zones.timeGutterWidth == width-CalendarModel.timeColumnWidth, "Hiding a timezone reclaims its calendar column width")
+            zones.toggleComparisonTimeZoneVisibility(primary)
+            check(zones.primaryTimeZoneID == primary && !zones.hiddenComparisonTimeZones.contains(primary), "The primary calendar timezone cannot be hidden accidentally")
+            zones.setComparisonZone(original[0],at:1)
+            check(zones.hiddenComparisonTimeZones.contains(original[0]) && zones.visibleComparisonTimeZones == [original[1]], "Hidden status follows a timezone when comparison slots are reordered")
+            zones.toggleComparisonTimeZoneVisibility(original[0])
+            check(zones.clockZones.count == 3 && zones.timeGutterWidth == width, "Showing the timezone restores its column and spacing")
+            zones.toggleComparisonTimeZoneVisibility(original[0])
+            let slot = zones.comparisonTimeZones.firstIndex(of:original[0])!
+            zones.setComparisonZone(nil,at:slot)
+            check(!zones.hiddenComparisonTimeZones.contains(original[0]), "Removing a timezone clears stale hidden state")
+        }
+        do {
+            let shortcuts = SunshineShortcut.all
+            check(Set(shortcuts.map(\.id)).count == shortcuts.count, "Shortcut reference has stable unique entries")
+            check(shortcuts.filter { $0.matches("cmd shift drag") }.contains { $0.title == "Move a shared event boundary" }, "Shortcut search accepts typed modifier names and gestures")
+            check(shortcuts.filter { $0.matches("weather") }.contains { $0.keys == ["⇧","W"] }, "Weather shortcut is discoverable by action")
+            check(shortcuts.filter { $0.matches("notes") }.contains { $0.title == "Bold / italic notes" }, "Shortcut search includes contextual notes")
+            check(shortcuts.filter { $0.matches("⌘⇧ drag") }.contains { $0.title == "Move a shared event boundary" }, "Shortcut search accepts adjacent modifier symbols")
+            let session = DateJumpSession()
+            session.reset(calendar:.current,reference:Date(),events:[],sources:[])
+            session.query = "keyboard shortcuts"
+            check(session.items.contains { if case .shortcuts = $0.action { return true }; return false }, "Command palette exposes the shortcut reference")
+            session.query = "hotkeys"
+            check(session.items.contains { if case .shortcuts = $0.action { return true }; return false }, "Command palette accepts hotkeys as a synonym")
+        }
+        do {
+            let model = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            let earlier = model.entries.first { $0.id == "one" }!, later = model.entries.first { $0.id == "two" }!
+            model.jump(to:earlier.start)
+            let upward = CalendarMath.sharedBoundaryChanges(earlier:earlier,later:later,minutes:-15)
+            check(upward.count == 2 && upward[0].end == upward[1].start, "Shared resize preserves an exact common boundary")
+            check(upward[0].start == earlier.start && upward[1].end == later.end, "Shared resize leaves the two outside endpoints unchanged")
+            check(upward[0].end == earlier.end.addingTimeInterval(-900) && upward[1].start == later.start.addingTimeInterval(-900), "Dragging upward shortens the earlier event and extends the later event")
+            let downward = CalendarMath.sharedBoundaryChanges(earlier:earlier,later:later,minutes:15)
+            check(downward[0].end == earlier.end.addingTimeInterval(900) && downward[1].start == later.start.addingTimeInterval(900), "Dragging downward extends the earlier event and shortens the later event")
+            let lower = CalendarMath.sharedBoundaryChanges(earlier:earlier,later:later,minutes:-999)
+            let upper = CalendarMath.sharedBoundaryChanges(earlier:earlier,later:later,minutes:999)
+            check(lower[0].end.timeIntervalSince(lower[0].start) == 60 && lower[0].end == lower[1].start, "Upward shared resize clamps both events together at one minute")
+            check(upper[1].end.timeIntervalSince(upper[1].start) == 60 && upper[0].end == upper[1].start, "Downward shared resize clamps both events together at one minute")
+            var invalid = later; invalid.start = invalid.start.addingTimeInterval(60)
+            check(CalendarMath.sharedBoundaryChanges(earlier:earlier,later:invalid,minutes:5).isEmpty, "Separated events cannot be joined by shared resize")
+            invalid = later; invalid.writable = false
+            check(CalendarMath.sharedBoundaryChanges(earlier:earlier,later:invalid,minutes:5).isEmpty, "Shared resize refuses read-only partners")
+            invalid = later; invalid.allDay = true
+            check(CalendarMath.sharedBoundaryChanges(earlier:earlier,later:invalid,minutes:5).isEmpty, "Shared timed resize excludes all-day events")
+            check(model.resizeSharedBoundary(earlier:earlier,later:later,minutes:-15), "Shared boundary saves both event changes")
+            check(model.entries.first { $0.id == earlier.id }?.end == upward[0].end && model.entries.first { $0.id == later.id }?.start == upward[1].start, "Both stored events use the new shared boundary")
+            model.undo()
+            check(model.entries.first { $0.id == earlier.id }?.end == earlier.end && model.entries.first { $0.id == later.id }?.start == later.start, "One undo restores both sides of a shared resize")
+            model.redo()
+            check(model.entries.first { $0.id == earlier.id }?.end == upward[0].end && model.entries.first { $0.id == later.id }?.start == upward[1].start, "One redo reapplies both sides of a shared resize")
+        }
+        do {
+            let model = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            let event = model.shown.first(where: \.writable)!
+            let destination = model.sources.first { $0.writable && $0.id != event.calendarID && !$0.color.isEqual(event.color) }!
+            model.edit(event)
+            let session = EventEditorSession(model:model,draft:model.draft!)
+            session.draft.calendarID = destination.id
+            check(model.shown.first(where:{ $0.id == event.id })?.color.isEqual(destination.color) == true, "Changing the editor calendar immediately recolors the existing rectangle")
+            check(model.entries.first(where:{ $0.id == event.id })?.calendarID == event.calendarID, "Unsaved color preview does not modify the stored event")
+            session.stop(); model.draft = nil
+            check(model.shown.first(where:{ $0.id == event.id })?.color.isEqual(event.color) == true, "Cancel restores the original rectangle color")
+            var first = event; first.id = "title-first"; first.title = "Walk with Sebastian"; first.location = "Coffee shop"
+            var duplicate = first; duplicate.id = "title-repeat"
+            var second = first; second.id = "title-second"; second.title = "Walk with Nan"
+            let index = PaletteEventIndex([first,duplicate,second])
+            check(index.titleSuggestions("walk",excluding:nil,reference:event.start).count == 2, "Title suggestions deduplicate repeated event names")
+            check(index.titleSuggestions("WALK Seb",excluding:nil,reference:event.start) == [first.title], "Title matching supports case-insensitive partial words")
+            check(index.titleSuggestions("Coffee",excluding:nil,reference:event.start).isEmpty, "Location-only matches do not become title suggestions")
+            check(index.titleSuggestions(first.title,excluding:nil,reference:event.start).isEmpty, "Exact titles do not offer redundant suggestions")
+            check(index.titleSuggestions("w",excluding:nil,reference:event.start).isEmpty, "Title searches wait for at least two characters")
+            model.edit(event)
+            let editor = EventEditorSession(model:model,draft:model.draft!)
+            let before = editor.draft
+            editor.chooseTitle(first.title)
+            check(editor.draft.title == first.title && editor.draft.start == before.start && editor.draft.end == before.end && editor.draft.calendarID == before.calendarID && editor.draft.notes == before.notes, "Choosing a title only changes the event name")
+            editor.draft.title = "Me"
+            editor.draft.title = "zzzz-no-matching-event"
+            try? await Task.sleep(nanoseconds:240_000_000)
+            check(editor.titleSuggestions.isEmpty, "Old background title matches cannot replace results for a newer query")
+            editor.stop(); model.draft = nil
+        }
+        do {
+            let alarm = EKAlarm(relativeOffset:-900)
+            alarm.soundName = "Glass"
+            let place = EKStructuredLocation(title:"Meeting place")
+            place.radius = 120
+            alarm.structuredLocation = place; alarm.proximity = .enter
+            let copy = EventSnapshot.detachedAlarm(alarm)
+            check(copy !== alarm && copy.relativeOffset == -900 && copy.soundName == "Glass", "Pasted alarms are fresh objects preserving timing and sound")
+            check(copy.structuredLocation !== alarm.structuredLocation && copy.structuredLocation?.title == "Meeting place" && copy.proximity == .enter, "Pasted alarm locations are detached and preserve geofence details")
+            let absolute = EKAlarm(absoluteDate:Date(timeIntervalSince1970:1800000000))
+            absolute.emailAddress = "sample@example.com"
+            let fresh = EventSnapshot.detachedAlarm(absolute)
+            check(fresh.absoluteDate == absolute.absoluteDate && fresh.emailAddress == absolute.emailAddress, "Detached absolute and email alerts preserve their settings")
+        }
+        do {
+            let model = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            let event = model.palettePreviewEvents.first!
+            model.edit(event)
+            let original = model.draft!
+            let editor = EventEditorSession(model:model,draft:original)
+            var calendarUpdates = 0
+            let subscription = model.objectWillChange.sink { calendarUpdates += 1 }
+            for character in "tweet announcement: 4–0 unanimous 🌞" { editor.draft.title.append(character) }
+            editor.draft.notes = "First line\nSecond line"
+            editor.draft.location = "San Francisco"
+            try? await Task.sleep(nanoseconds:240_000_000)
+            check(calendarUpdates == 0, "Editing an existing title, notes or location never invalidates the whole calendar")
+            check(model.draft?.hasSameContent(as:original) == true, "The opening draft stays available for shortcuts while edits remain local")
+            check(editor.draft.title.hasSuffix("unanimous 🌞") && editor.draft.notes.contains("\n"), "Local editing immediately retains the latest text, Unicode and line breaks")
+            editor.stop()
+            check(model.save(editor.draft), "Saving the local editor draft succeeds immediately")
+            check(model.palettePreviewEvents.first(where:{ $0.id == event.id })?.title == editor.draft.title, "Save uses the latest typed title without waiting for a preview timer")
+            model.draft = nil
+            model.newEvent()
+            let pending = EventEditorSession(model:model,draft:model.draft!)
+            calendarUpdates = 0
+            for character in "A new event typed quickly" { pending.draft.title.append(character) }
+            check(calendarUpdates == 0, "New-event keystrokes do not synchronously invalidate the calendar")
+            try? await Task.sleep(nanoseconds:240_000_000)
+            check(calendarUpdates == 1 && model.draft?.title == pending.draft.title, "A burst of typing produces just one new-event preview update after a pause")
+            pending.draft.start = pending.draft.start.addingTimeInterval(300)
+            check(model.draft?.start == pending.draft.start, "Date changes move the new-event preview immediately")
+            pending.draft.title = "Cancel before preview"
+            pending.stop(); model.draft = nil
+            try? await Task.sleep(nanoseconds:240_000_000)
+            check(model.draft == nil, "A cancelled editor cannot reappear through a queued preview")
+            model.newEvent()
+            let superseded = EventEditorSession(model:model,draft:model.draft!)
+            superseded.draft.title = "Old draft"
+            model.newEvent()
+            let nextID = model.draft?.id
+            try? await Task.sleep(nanoseconds:240_000_000)
+            check(model.draft?.id == nextID && model.draft?.title != "Old draft", "A late preview cannot overwrite a different editor session")
+            superseded.stop(); model.draft = nil
+            withExtendedLifetime(subscription) {}
         }
         do {
             var calendar = Calendar(identifier:.gregorian)
@@ -36,7 +379,7 @@ import SwiftUI
         check(CalendarReadOnlyReason.resolve(type:.subscription,subscribed:false,account:"Holidays") == .subscription, "Subscribed calendar types explain their external feed")
         check(CalendarReadOnlyReason.resolve(type:.calDAV,subscribed:true,account:"Google") == .subscription, "CalDAV subscriptions are recognized as feeds rather than shared permissions")
         check(CalendarReadOnlyReason.resolve(type:.birthday,subscribed:false,account:"Contacts") == .birthdays && CalendarReadOnlyReason.birthdays.explanation.contains("Contacts"), "Birthday calendars explain that changes belong in Contacts")
-        check(CalendarReadOnlyReason.resolve(type:.calDAV,subscribed:false,account:"Family - SHARED") == .accountAccess("Family - SHARED"), "Calendar titles do not cause guessed sharing or subscription reasons")
+        check(CalendarReadOnlyReason.resolve(type:.calDAV,subscribed:false,account:"Family - Shared") == .accountAccess("Family - Shared"), "Calendar titles do not cause guessed sharing or subscription reasons")
         check(CalendarReadOnlyReason.resolve(type:.exchange,subscribed:false,account:"Work") == .accountAccess("Work"), "Exchange calendars retain their account-specific explanation")
         check(CalendarReadOnlyReason.resolve(type:.local,subscribed:false,account:"") == .unspecified && CalendarReadOnlyReason.unspecified.explanation.contains("doesn’t provide"), "Unavailable read-only reasons are explicitly identified as unknown")
         check(CalendarReadOnlyReason.accountAccess("Google").explanation.contains("macOS doesn’t say"), "Account permissions explain the limits of macOS permission metadata")
@@ -117,20 +460,128 @@ import SwiftUI
             check(firstPanel === presenter.panel && presenter.panel?.isVisible == false, "The palette reuses its prepared window without showing or rebuilding it")
             check(DateJumpParser.parse(String(repeating:"a",count:1000),reference:reference,calendar:calendar) == nil, "Oversized pasted input does not perform expensive date parsing")
         }
+        do {
+            var calendar = Calendar(identifier:.gregorian); calendar.timeZone = TimeZone(identifier:"America/Los_Angeles")!
+            let reference = calendar.date(from:DateComponents(year:2026,month:11,day:15))!
+            func day(_ month: Int, _ day: Int, hour: Int = 0, minute: Int = 0) -> Date { calendar.date(from:DateComponents(year:2026,month:month,day:day,hour:hour,minute:minute))! }
+            for (input,expected) in [("next Friday",day(11,20)),("Friday",day(11,20)),("last Friday",day(11,13)),("this Friday",day(11,20)),("in three weeks",day(12,6)),("in 1 month",day(12,15)),("next month",day(12,1)),("next week",day(11,22)),("Christmas",day(12,25))] {
+                check(DateJumpParser.parse(input,reference:reference,calendar:calendar) == expected, "Richer date expression resolves correctly: \(input)")
+            }
+            check(DateJumpParser.parse("next Friday",reference:day(11,20),calendar:calendar) == day(11,27), "Next weekday means a future occurrence when today is that weekday")
+            check(DateJumpParser.parse("in two cats",reference:reference,calendar:calendar) == nil, "Unsupported relative-date units do not produce a guessed date")
+            let lunchCandidate = PaletteEventParser.parse("Lunch tomorrow at noon for 1h",reference:reference,calendar:calendar)
+            check(lunchCandidate != nil, "Natural event proposal parses: lunch")
+            let lunch = lunchCandidate!
+            check(lunch.title == "Lunch" && lunch.start == day(11,16,hour:12) && lunch.minutes == 60, "Natural event creation parses title, tomorrow, noon and duration")
+            let dinnerCandidate = PaletteEventParser.parse("Create dinner Dec11 at 7:30pm for 1h 30m",reference:reference,calendar:calendar)
+            check(dinnerCandidate != nil, "Natural event proposal parses: dinner")
+            let dinner = dinnerCandidate!
+            check(dinner.title == "dinner" && dinner.start == day(12,11,hour:19,minute:30) && dinner.minutes == 90, "Natural event creation handles explicit dates and combined durations")
+            let coffeeCandidate = PaletteEventParser.parse("Coffee next Friday at 15:00 at Tartine for 45 minutes",reference:reference,calendar:calendar)
+            check(coffeeCandidate != nil, "Natural event proposal parses: coffee")
+            let coffee = coffeeCandidate!
+            check(coffee.location == "Tartine" && coffee.start == day(11,20,hour:15) && coffee.minutes == 45, "Natural creation accepts a location and a 24-hour time")
+            let holidayCandidate = PaletteEventParser.parse("Holiday Christmas all day",reference:reference,calendar:calendar)
+            check(holidayCandidate != nil, "Natural event proposal parses: holiday")
+            let holiday = holidayCandidate!
+            check(holiday.allDay && holiday.start == day(12,25), "Natural creation supports explicit all-day events")
+            check(PaletteEventParser.parse("Lunch for John tomorrow at noon",reference:reference,calendar:calendar)?.title == "Lunch for John", "The word for in an event title is not mistaken for a duration")
+            for input in ["Dinner with John","find Lunch tomorrow at noon","search dinner at 7pm","Lunch tomorrow at 25pm","Lunch tomorrow at 12:99","Lunch tomorrow at noon for 0m"] {
+                check(PaletteEventParser.parse(input,reference:reference,calendar:calendar) == nil, "Ambiguous searches and invalid event times do not create a guessed event: \(input)")
+            }
+            check(PaletteEventParser.durationMinutes("1.5 hours") == 90 && PaletteEventParser.durationMinutes("1h30m") == 90, "Event durations support fractional hours and compact units")
+            check(PaletteTimeZones.matches("London") == ["Europe/London"] && PaletteTimeZones.matches("Buenos Aires") == ["America/Argentina/Buenos_Aires"], "Timezone commands resolve city aliases")
+            check(PaletteTimeZones.matches("America/New_York") == ["America/New_York"], "Timezone commands accept explicit IANA identifiers")
+            check(PaletteTimeZones.command("make Buenos Aires primary")?.operation == .primary && PaletteTimeZones.command("primary timezone London")?.query == "London", "Primary timezone command forms resolve to the requested operation")
+            check(PaletteTimeZones.command("add London")?.operation == .add && PaletteTimeZones.command("remove London")?.operation == .remove, "Timezone commands distinguish addition and removal")
+            check(PaletteTimeZones.command("Dinner with John") == nil, "Ordinary event searches are not mistaken for timezone commands")
+            let events = [
+                CalendarEntry(id:"flight-future",title:"Flight to Miami",start:day(11,17),end:day(11,17,hour:5),calendarID:"work",color:.systemOrange,location:"San Francisco Airport"),
+                CalendarEntry(id:"dinner-search",title:"Dinner with John",start:day(11,16,hour:19),end:day(11,16,hour:20),calendarID:"work",color:.systemPurple,location:"Tartine"),
+                CalendarEntry(id:"cafe-search",title:"Café notes",start:day(11,18),end:day(11,18,hour:1),calendarID:"work",color:.systemBlue,writable:false)
+            ]
+            let index = PaletteEventIndex(events)
+            check(index.matches("find flight",reference:reference).first?.id == "flight-future", "Event search accepts find and matches event titles")
+            check(index.matches("john tartine",reference:reference).first?.id == "dinner-search", "Event search combines title and location terms")
+            check(index.matches("cafe",reference:reference).first?.writable == false, "Accent-insensitive event search includes read-only events for viewing")
+            let session = DateJumpSession()
+            session.reset(calendar:calendar,reference:reference,events:events,primary:"America/Los_Angeles",comparisons:["America/New_York","America/Chicago"])
+            session.query = "flight"
+            check(session.items.first?.title == "Flight to Miami", "Palette immediately searches the loaded event index")
+            session.query = "12/11"
+            if case .jump = session.items.first?.action { check(true, "Existing numeric date jumps retain first priority") } else { check(false, "Existing numeric date jumps retain first priority") }
+            session.query = "Lunch tomorrow at noon for 1h"
+            if case .create(let proposal) = session.selectedAction { check(proposal.title == "Lunch", "Creation results provide a proposal to review") } else { check(false, "Creation results provide a proposal to review") }
+            session.query = "add London"
+            if case .chooseReplacement(let id) = session.selectedAction { check(id == "Europe/London", "A full timezone ribbon requires an explicit replacement choice") } else { check(false, "A full timezone ribbon requires an explicit replacement choice") }
+            session.showReplacementChoices(for:"Europe/London")
+            check(session.items.count == 2, "Both existing comparison zones are offered as replacement choices")
+            session.moveSelection(1)
+            if case .replaceTimeZone(let id,let slot) = session.selectedAction { check(id == "Europe/London" && slot == 1, "Keyboard navigation selects the specific timezone replacement") } else { check(false, "Keyboard navigation selects the specific timezone replacement") }
+            session.reset(calendar:calendar,reference:reference,primary:"Europe/London")
+            session.query = "make London primary"
+            check(session.items.isEmpty && session.emptyMessage.contains("already"), "An already-primary timezone explains why no change is offered")
+            session.reset(calendar:calendar,reference:reference)
+            session.query = "Dinner"
+            session.receiveIndex(index)
+            session.query = "cafe"
+            try? await Task.sleep(nanoseconds:180_000_000)
+            check(session.items.first?.title == "Café notes", "Background event filtering ignores superseded query results")
+            let actionModel = CalendarModel(bank:EventBankStore(folder:nil,watch:false),reconnectIfAuthorized:false)
+            let countBefore = actionModel.palettePreviewEvents.count
+            actionModel.performPaletteAction(.create(lunch))
+            check(actionModel.draft?.title == "Lunch" && actionModel.draft?.start == lunch.start && actionModel.palettePreviewEvents.count == countBefore, "Palette creation opens the normal event editor without saving an event")
+            actionModel.draft = nil
+            let sharedEvent = actionModel.palettePreviewEvents.first(where:{ !$0.writable })!
+            actionModel.performPaletteAction(.openEvent(sharedEvent))
+            check(actionModel.draft?.original?.id == sharedEvent.id && actionModel.draft?.original?.writable == false, "Searching across dates opens the existing read-only event's details")
+            actionModel.draft = nil
+            let oldPrimary = UserDefaults.standard.object(forKey:"primaryTimeZone"), oldComparisons = UserDefaults.standard.object(forKey:"comparisonTimeZones")
+            defer { UserDefaults.standard.set(oldPrimary,forKey:"primaryTimeZone"); UserDefaults.standard.set(oldComparisons,forKey:"comparisonTimeZones") }
+            actionModel.setPrimaryTimeZone("America/Los_Angeles")
+            actionModel.comparisonTimeZones = []
+            actionModel.performPaletteAction(.timeZone(.add,"Europe/London"))
+            actionModel.performPaletteAction(.timeZone(.add,"Europe/London"))
+            check(actionModel.comparisonTimeZones == ["Europe/London"], "Palette adds a comparison timezone without duplicates")
+            actionModel.setComparisonZone("America/New_York",at:1)
+            actionModel.performPaletteAction(.timeZone(.add,"Europe/Paris"))
+            check(actionModel.comparisonTimeZones == ["Europe/London","America/New_York"], "An add command never silently overwrites a full timezone ribbon")
+            actionModel.performPaletteAction(.replaceTimeZone("Europe/Paris",1))
+            check(actionModel.comparisonTimeZones == ["Europe/London","Europe/Paris"], "A confirmed replacement changes only the chosen comparison slot")
+            actionModel.performPaletteAction(.timeZone(.primary,"Europe/London"))
+            check(actionModel.primaryTimeZoneID == "Europe/London", "Palette primary command uses the existing primary-timezone behavior")
+            actionModel.performPaletteAction(.timeZone(.remove,"Europe/Paris"))
+            check(!actionModel.comparisonTimeZones.contains("Europe/Paris") && actionModel.primaryTimeZoneID == "Europe/London", "Removing a comparison does not remove the primary timezone")
+        }
         let pickerSources = [
-            CalendarSource(id:"gmail-health",title:"Health 👟",account:"DevonZuegel@gmail.com",color:.systemPink,writable:true),
-            CalendarSource(id:"google-elc",title:"Devon ELC",account:"Google",color:.systemGreen,writable:false),
-            CalendarSource(id:"gmail-elc",title:"Devon ELC",account:"DevonZuegel@gmail.com",color:.systemTeal,writable:true),
+            CalendarSource(id:"gmail-health",title:"Health 👟",account:"alex@example.com",color:.systemPink,writable:true),
+            CalendarSource(id:"google-elc",title:"Work",account:"Google",color:.systemGreen,writable:false),
+            CalendarSource(id:"gmail-elc",title:"Work",account:"alex@example.com",color:.systemTeal,writable:true),
             CalendarSource(id:"icloud-misc",title:"Misc",account:"iCloud",color:.systemPurple,writable:true),
-            CalendarSource(id:"gmail-uber",title:"Über plans",account:"DevonZuegel@gmail.com",color:.systemBlue,writable:true)
+            CalendarSource(id:"gmail-uber",title:"Über plans",account:"alex@example.com",color:.systemBlue,writable:true)
         ]
+        let referenceTitles = ["Holidays in United States","Hours ⏰","Life 📅","Future 🔮","Meetings 📞","Work","Project tasks 🦚","Misc 🤷‍♀️","Projects 📘","Fun 🥳","Reading 📚","Health 👟","Writing 🖋️","Lieblings ❤️","Shared plans","Family - Shared","Meeting availability [Demo]"]
+        let orderedSources = referenceTitles.enumerated().reversed().map { index,title in CalendarSource(id:"order-\(index)",title:title,account:"Personal",color:.systemBlue,writable:true) }
+        check(CalendarPickerAccount.sections(orderedSources).first?.sources.map(\.title) == referenceTitles, "Picker matches the exact Apple Calendar order from the user's reference")
+        check(CalendarSourceOrder.sorted(orderedSources).map(\.title) == referenceTitles, "Main calendar list uses the same Apple Calendar order as the picker")
+        check(CalendarPickerAccount.sections(orderedSources,query:"i").first?.sources.map(\.title) == referenceTitles.filter { $0.range(of:"i",options:.caseInsensitive) != nil }, "Calendar search preserves the requested order among matching calendars")
+        for account in ["Google","iCloud"] {
+            let hues: [CGFloat] = [0,0.08,0.16,0.33,0.5,0.6,0.75,0.88]
+            let rainbow = hues.enumerated().map { index,hue in CalendarSource(id:"rainbow-\(index)",title:"Color \(index)",account:account,color:NSColor(calibratedHue:hue,saturation:0.8,brightness:0.8,alpha:1),writable:true) }
+            let gray = CalendarSource(id:"neutral",title:"A neutral",account:account,color:NSColor(calibratedWhite:0.7,alpha:1),writable:true)
+            let scrambled = [gray]+Array(rainbow.reversed())
+            let expected = rainbow.map(\.id)+[gray.id]
+            check(CalendarSourceOrder.sorted(scrambled).map(\.id) == expected, "\(account) sidebar calendars follow red-to-violet rainbow order with neutrals last")
+            check(CalendarPickerAccount.sections(scrambled).first?.sources.map(\.id) == expected, "\(account) picker matches the sidebar's rainbow order")
+            check(CalendarPickerAccount.sections(scrambled,query:"Color").first?.sources.map(\.id) == rainbow.map(\.id), "\(account) search preserves rainbow order")
+        }
         let pickerAccounts = CalendarPickerAccount.sections(pickerSources)
-        check(pickerAccounts.map(\.title) == ["DevonZuegel@gmail.com","Google","iCloud"], "Calendar picker groups calendars under a single heading for each account")
-        check(pickerAccounts[0].sources.map(\.id) == ["gmail-elc","gmail-health","gmail-uber"], "Calendar names are sorted within their account")
-        check(CalendarPickerAccount.sections(pickerSources,query:"ELC").flatMap(\.sources).map(\.id) == ["gmail-elc","google-elc"], "Duplicate calendar names remain distinct choices across accounts")
-        check(CalendarPickerAccount.sections(pickerSources,query:"GMAIL").first?.sources.count == 3, "Calendar search matches account names without case sensitivity")
+        check(pickerAccounts.map(\.title) == ["alex@example.com","Google","iCloud"], "Calendar picker groups calendars under a single heading for each account")
+        check(pickerAccounts[0].sources.map(\.id) == ["gmail-elc","gmail-health","gmail-uber"], "Calendar picker keeps the requested calendar order within each account")
+        check(CalendarPickerAccount.sections(pickerSources,query:"Work").flatMap(\.sources).map(\.id) == ["gmail-elc","google-elc"], "Duplicate calendar names remain distinct choices across accounts")
+        check(CalendarPickerAccount.sections(pickerSources,query:"ALEX").first?.sources.count == 3, "Calendar search matches account names without case sensitivity")
         check(CalendarPickerAccount.sections(pickerSources,query:"uber").flatMap(\.sources).map(\.id) == ["gmail-uber"], "Calendar search matches names with diacritics")
-        check(CalendarPickerAccount.sections(pickerSources,query:"google elc").flatMap(\.sources).map(\.id) == ["google-elc"], "Search terms can combine calendar and account names")
+        check(CalendarPickerAccount.sections(pickerSources,query:"google work").flatMap(\.sources).map(\.id) == ["google-elc"], "Search terms can combine calendar and account names")
         check(CalendarPickerAccount.sections(pickerSources,query:"  \n ").flatMap(\.sources).count == pickerSources.count, "Whitespace-only search keeps all calendars available")
         check(CalendarPickerAccount.sections(pickerSources,query:"no such calendar").isEmpty && CalendarPickerAccount.sections([]).isEmpty, "Empty and unmatched calendar lists remain empty")
         check(pickerAccounts[1].sources[0].color == pickerSources[1].color && !pickerAccounts[1].sources[0].writable, "Calendar grouping preserves original colors and caller-provided permissions")
@@ -157,17 +608,30 @@ import SwiftUI
         let graphWeather = WeatherOverlay()
         for layer in WeatherOverlay.GraphLayer.allCases {
             graphWeather.selectGraphLayer(layer,exclusively:true)
-            let flags = [graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind]
+            let flags = [graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind,graphWeather.showHumidity]
             check(flags.filter { $0 }.count == 1, "Shift-click leaves exactly one weather layer visible")
             graphWeather.selectGraphLayer(layer,exclusively:false)
-            check(![graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind].contains(true), "Normal click toggles the isolated layer off")
+            check(![graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind,graphWeather.showHumidity].contains(true), "Normal click toggles the isolated layer off")
             graphWeather.selectGraphLayer(layer,exclusively:true)
             graphWeather.selectGraphLayer(layer,exclusively:true)
-            check([graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind].allSatisfy { $0 }, "Shift-clicking the isolated layer restores every layer")
+            check([graphWeather.showSky,graphWeather.showTemperature,graphWeather.showUV,graphWeather.showRain,graphWeather.showWind,graphWeather.showHumidity].allSatisfy { $0 }, "Shift-clicking the isolated layer restores every layer")
+        }
+        check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*11/60,command:true) == 10, "Command-drag rounds to five-minute increments")
+        check(CalendarMath.snappedMinutes(-CalendarMath.hourHeight*11/60,command:true) == -10, "Command-drag snaps earlier times to five-minute increments")
+        check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*22/60,command:true) == 20 && CalendarMath.snappedMinutes(CalendarMath.hourHeight*23/60,command:true) == 25, "Command-drag rounds at the nearest five-minute midpoint")
+        check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*11/60,fine:true,command:true) == 10, "Command's five-minute movement takes precedence over Shift precision")
+        do {
+            func height(_ minutes: CGFloat) -> CGFloat { minutes/60*CalendarMath.hourHeight }
+            check(CalendarMath.creationRange(from:height(9*60+7),to:height(9*60+38),command:true) == 545...580, "Command creation snaps both the starting cursor and ending cursor to five-minute boundaries")
+            check(CalendarMath.creationRange(from:height(9*60+8),to:height(9*60+38),command:true) == 550...580, "Command creation rounds a starting cursor to the nearest five-minute boundary")
+            check(CalendarMath.creationRange(from:height(9*60+38),to:height(9*60+7),command:true) == 545...580, "Upward Command creation also uses five-minute boundaries")
+            check(CalendarMath.creationRange(from:height(9*60+7),to:height(9*60+9),command:true) == 545...550, "A small Command creation drag still creates at least five minutes")
+            check(CalendarMath.creationRange(from:height(1439),to:height(1445),command:true) == 1435...1440, "Command creation respects midnight and a five-minute minimum")
+            check(CalendarMath.creationRange(from:height(547),to:height(578),fine:true,command:true) == 545...580, "Command creation takes precedence over Shift precision")
         }
         check(CalendarMath.snappedMinutes(64) == 60, "One hour drag")
         check(CalendarMath.snappedMinutes(-64) == -60, "Negative drag")
-        check(CalendarMath.snappedMinutes(9) == 10, "Default grid rounds to the nearest five minutes")
+        check(CalendarMath.snappedMinutes(9) == 15, "Default grid rounds to the nearest fifteen minutes")
         check(CalendarMath.snappedMinutes(2) == 0, "Tiny drag snaps to zero")
         check(CalendarViewMode.year.cycled(by:1) == .day, "View cycling wraps forward")
         check(CalendarViewMode.day.cycled(by:-1) == .year, "View cycling wraps backward")
@@ -327,9 +791,9 @@ import SwiftUI
         locationAutocomplete.select(LocationSuggestion(title:"Castro Fitness",subtitle:"San Francisco, CA"))
         check(chosenLocation == "Castro Fitness, San Francisco, CA", "Clicking a suggestion still selects its address when the field loses focus")
 
-        check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*6/60) == 5 && CalendarMath.snappedMinutes(-CalendarMath.hourHeight*6/60) == -5, "Default dragging snaps forward and backward to five-minute intervals")
+        check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*11/60) == 15 && CalendarMath.snappedMinutes(-CalendarMath.hourHeight*11/60) == -15, "Default dragging snaps forward and backward to fifteen-minute intervals")
         check(CalendarMath.snappedMinutes(CalendarMath.hourHeight*6/60,fine:true) == 6, "Shift retains one-minute dragging precision")
-        check(BankTaskResize.minutes(original:60,translation:CalendarMath.hourHeight*6/60,top:false,fine:false) == 65, "Bank duration resize shares the five-minute grid")
+        check(BankTaskResize.minutes(original:60,translation:CalendarMath.hourHeight*11/60,top:false,fine:false) == 75, "Bank duration resize shares the fifteen-minute default grid")
         let destination = "Castro Fitness, 2275 Market St, San Francisco, CA"
         let directions = URLComponents(url:LocationDirections.url(for:destination)!,resolvingAgainstBaseURL:false)!
         check(directions.host == "www.google.com" && directions.path == "/maps/dir/" && directions.queryItems?.first(where:{ $0.name == "api" })?.value == "1", "Location pin builds a Google Maps directions URL")
@@ -338,6 +802,10 @@ import SwiftUI
         let specialURL = URLComponents(url:LocationDirections.url(for:specialAddress)!,resolvingAgainstBaseURL:false)!
         check(specialURL.queryItems?.count == 2 && specialURL.queryItems?.first(where:{ $0.name == "destination" })?.value == specialAddress, "Directions safely encode punctuation and non-ASCII address text")
         check(LocationDirections.url(for:"  ") == nil && LocationDirections.url(for:"https://meet.google.com/example") == nil, "Empty locations and video links do not offer street directions")
+        check(WeatherTopBand.tone(isDay:false,uv:8,showUV:true) == .night, "Night band stays slate regardless of UV values")
+        check(WeatherTopBand.tone(isDay:true,uv:2.9,showUV:true) == .low && WeatherTopBand.tone(isDay:true,uv:3,showUV:true) == .moderate && WeatherTopBand.tone(isDay:true,uv:6,showUV:true) == .high, "Warm band maps daytime UV thresholds consistently")
+        check(WeatherTopBand.tone(isDay:true,uv:nil,showUV:true) == .low && WeatherTopBand.tone(isDay:true,uv:.nan,showUV:true) == .low, "Missing or invalid UV still shows daylight")
+        check(WeatherTopBand.tone(isDay:true,uv:8,showUV:false) == .low, "Turning off UV preserves the daylight band")
         let emptyWeatherScale = WeatherStripScale(hours:[])
         check(emptyWeatherScale.upper > emptyWeatherScale.lower, "Empty forecast strip has a valid temperature scale")
         check(emptyWeatherScale.fraction(emptyWeatherScale.lower) == 0 && emptyWeatherScale.fraction(emptyWeatherScale.upper) == 1, "Weather strip maps temperature endpoints consistently")
@@ -378,6 +846,20 @@ import SwiftUI
         eventLabelCalendar.timeZone = TimeZone(identifier:"America/Los_Angeles")!
         func labelDate(_ hour: Int, _ minute: Int = 0) -> Date {
             eventLabelCalendar.date(from:DateComponents(year:2026,month:11,day:14,hour:hour,minute:minute))!
+        }
+        do {
+        var zonedEvent = CalendarEntry(id:"zone-test",title:"Volleyball",start:labelDate(14),end:labelDate(15,30),calendarID:"test",color:.systemPink,originalTimeZoneID:"America/New_York")
+        var pacific = eventLabelCalendar; pacific.timeZone = TimeZone(identifier:"America/Los_Angeles")!
+        zonedEvent.start = pacific.date(from:DateComponents(year:2026,month:11,day:21,hour:14))!
+        zonedEvent.end = zonedEvent.start.addingTimeInterval(5400)
+        check(EventTimeLabel.originalZoneLabel(for:zonedEvent,viewTimeZone:pacific.timeZone) == "5–6:30pm ET","Original-zone badge includes complete converted range and zone")
+        check(EventTimeLabel.originalZoneLabel(for:zonedEvent,viewTimeZone:TimeZone(identifier:"America/New_York")!) == nil,"Same-zone events have no badge")
+        zonedEvent.originalTimeZoneID = nil
+        check(EventTimeLabel.originalZoneLabel(for:zonedEvent,viewTimeZone:pacific.timeZone) == nil,"Floating events have no original-zone badge")
+        zonedEvent.originalTimeZoneID = "invalid-zone"
+        check(EventTimeLabel.originalZoneLabel(for:zonedEvent,viewTimeZone:pacific.timeZone) == nil,"Invalid zones do not produce misleading badges")
+        zonedEvent.originalTimeZoneID = "America/New_York"; zonedEvent.allDay = true
+        check(EventTimeLabel.originalZoneLabel(for:zonedEvent,viewTimeZone:pacific.timeZone) == nil,"All-day events have no time-zone badge")
         }
         check(EventTimeLabel.string(start:labelDate(14,40),end:labelDate(15,40),calendar:eventLabelCalendar) == "2:40–3:40pm · 1h", "Event time suppresses duplicate meridiem and includes duration")
         check(EventTimeLabel.string(start:labelDate(11,30),end:labelDate(12,30),calendar:eventLabelCalendar) == "11:30am–12:30pm · 1h", "Event time retains both meridiems when crossing noon")
@@ -502,6 +984,8 @@ import SwiftUI
             continuous.jump(to:continuous.calendar.date(byAdding:.month,value:2,to:sample.start)!)
             check(!continuous.entries.contains(where:{ $0.id == sample.id }), "Month initially excludes distant events")
             continuous.loadMonthScrollRange(start:continuous.calendar.date(byAdding:.month,value:-1,to:sample.start)!,end:continuous.calendar.date(byAdding:.month,value:4,to:sample.end)!)
+            for _ in 0..<100 where continuous.monthEventsLoading { await Task.yield() }
+            check(!continuous.monthEventsLoading, "Progressive month loader finishes sample weeks")
             check(continuous.entries.contains(where:{ $0.id == sample.id }), "Continuous month scroll loads neighboring month events")
             continuous.setView(.day)
             check(!continuous.entries.contains(where:{ $0.id == sample.id }), "Timeline ignores the month scroll loading range")
@@ -724,8 +1208,8 @@ import SwiftUI
         }
         check(CalendarMath.creationRange(from:64,to:160) == 60...150, "Forward drag selects a snapped 90-minute span")
         check(CalendarMath.creationRange(from:160,to:64) == 60...150, "Backward drag selects the same time span")
-        check(CalendarMath.creationRange(from:0,to:1) == 0...5, "Creation has a five-minute minimum on the default grid")
-        check(CalendarMath.creationRange(from:1530,to:1700) == 1435...1440, "Creation clamps at midnight")
+        check(CalendarMath.creationRange(from:0,to:1) == 0...15, "Creation has a fifteen-minute minimum on the default grid")
+        check(CalendarMath.creationRange(from:1530,to:1700) == 1425...1440, "Creation clamps at midnight")
         let creationModel = CalendarModel(bank:bank,reconnectIfAuthorized:false)
         let creationCanvas = CalendarCanvas(model:creationModel)
         creationCanvas.frame = NSRect(x:0,y:0,width:900,height:1800)
@@ -859,9 +1343,22 @@ import SwiftUI
         deletionModel.redo()
         check(!deletionModel.entries.contains(where:{ $0.id == "one" }), "Redo deletes the restored group")
         let history = CalendarModel(bank:bank,reconnectIfAuthorized:false)
+        let existingHistoryIDs = Set(history.entries.map(\.id))
+        let existingHistoryVisibility = history.visible
         var added = EventDraft(title:"Undo test", start:history.anchor, end:history.anchor.addingTimeInterval(3600), calendarID:"work", location:"Studio", notes:"Original notes", url:"https://example.com")
         check(history.save(added), "Create an undoable event")
         let addedID = history.entries.first(where:{ $0.title == "Undo test" })!.id
+        check(existingHistoryIDs.isSubset(of:Set(history.entries.map(\.id))), "Adding an event keeps every other event in the loaded calendar")
+        let previousStore = history.eventReadStore
+        let writeStore = history.store
+        let retainedEntries = history.entries
+        let retainedUndoCount = history.undoHistory.count
+        history.rebuildEventReadStore()
+        check(history.eventReadStore !== previousStore && history.store === writeStore, "A post-write refresh replaces the read store and preserves write-store ownership")
+        check(history.entries.map(\.id) == retainedEntries.map(\.id) && history.visible == existingHistoryVisibility, "Reconnecting the read store retains the rendered snapshot and calendar visibility")
+        check(history.undoHistory.count == retainedUndoCount, "Refreshing the EventKit connection preserves undo history")
+        history.reload()
+        check(existingHistoryIDs.union([addedID]).isSubset(of:Set(history.entries.map(\.id))), "The refreshed calendar includes both the new event and the existing events")
         history.edit(history.entries.first(where:{ $0.id == addedID })!)
         check(history.draft?.notes == "Original notes", "Preview retains full event details")
         added = history.draft!; added.title = "Edited event"; added.notes = "Updated notes"; added.allDay = true
@@ -876,6 +1373,7 @@ import SwiftUI
         history.undo()
         check(!history.entries.contains(where:{ $0.id == addedID }), "Second undo removes the created event")
         history.redo(); history.redo()
+        check(existingHistoryIDs.isSubset(of:Set(history.entries.map(\.id))) && history.visible == existingHistoryVisibility, "Undo and redo of creation never remove unrelated events or hide calendars")
         check(history.entries.first(where:{ $0.id == addedID })?.title == "Edited event", "Redo replays create then edit")
         history.selected = ["one"]
         let startBeforeMoves = history.selection.first!.start
@@ -1250,7 +1748,7 @@ import SwiftUI
         resizeModel.jump(to:resizeModel.calendar.startOfDay(for:Date()).addingTimeInterval(-86400))
         check(!resizeModel.resizeEvent("four",startEdge:false,minutes:30), "Read-only events cannot be resized")
         check(CalendarMath.snappedMinutes(9,fine:true) == 8, "Shift snaps drag movement to single minutes")
-        check(CalendarMath.snappedMinutes(-9,fine:true) == -8 && CalendarMath.snappedMinutes(-9) == -10, "Both snap precisions work for earlier times")
+        check(CalendarMath.snappedMinutes(-9,fine:true) == -8 && CalendarMath.snappedMinutes(-9) == -15, "Both snap precisions work for earlier times")
         check(CalendarMath.creationRange(from:0,to:1,fine:true) == 0...1, "Shift allows a one-minute new event")
         check(CalendarMath.creationRange(from:1700,to:1800,fine:true) == 1439...1440, "Fine creation remains within the day boundary")
         check(EventAttendee.email(from:URL(string:"mailto:person%2Bcalendar@example.com")!) == "person+calendar@example.com", "Attendee email decodes calendar participant addresses")
