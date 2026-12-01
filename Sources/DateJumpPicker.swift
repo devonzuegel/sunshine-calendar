@@ -207,6 +207,7 @@ struct DateJumpPicker: View {
                         ScrollView {
                             LazyVStack(spacing:0) {
                                 ForEach(Array(session.items.enumerated()),id:\.element.id) { index,item in
+                                    let isSelected = index == session.selectedIndex
                                     Button { perform(item.action) } label: {
                                         HStack(spacing:10) {
                                             if let date = item.date {
@@ -225,14 +226,14 @@ struct DateJumpPicker: View {
                                                 Text(item.subtitle).appFont(size:9).foregroundStyle(.secondary).lineLimit(1)
                                             }
                                             Spacer(minLength:2)
-                                            Image(systemName:"return").appFont(size:10).foregroundStyle(.tertiary).opacity(index == session.selectedIndex ? 1 : 0)
+                                            Image(systemName:"return").appFont(size:10).foregroundStyle(.tertiary).opacity(isSelected ? 1 : 0)
                                         }.padding(.horizontal,6).frame(maxWidth:.infinity,alignment:.leading).frame(height:AppTextSize.points(52))
-                                            .background(index == session.selectedIndex ? Color.primary.opacity(0.045) : .clear,in:RoundedRectangle(cornerRadius:8))
+                                            .background(isSelected ? Color.primary.opacity(0.045) : .clear,in:RoundedRectangle(cornerRadius:8))
                                             .contentShape(Rectangle())
                                     }.buttonStyle(.plain).padding(.vertical,AppTextSize.points(2))
                                         .onHover { if $0 { session.selectedIndex = index } }
                                         .accessibilityLabel(item.title+". "+item.subtitle)
-                                        .accessibilityAddTraits(index == session.selectedIndex ? .isSelected : [])
+                                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                                         .id(item.id)
                                 }
                             }
